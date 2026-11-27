@@ -585,6 +585,7 @@ static const char * const feature_name[] = {
     [CPU_FEATURE_BIT_SBUF_DIAG] = "sbuf-diag",
     [CPU_FEATURE_BIT_CACHE_DIAG] = "cache-diag",
     [CPU_FEATURE_BIT_BUSERR_TRAP] = "buserr-trap",
+    [CPU_FEATURE_BIT_MXCC_STREAM_RDY] = "mxcc-stream-rdy",
 #endif
 };
 
@@ -1035,6 +1036,8 @@ static const Property sparc_cpu_properties[] = {
                     CPU_FEATURE_BIT_CACHE_DIAG, false),
     DEFINE_PROP_BIT("buserr-trap", SPARCCPU, env.def.features,
                     CPU_FEATURE_BIT_BUSERR_TRAP, false),
+    DEFINE_PROP_BIT("mxcc-stream-rdy", SPARCCPU, env.def.features,
+                    CPU_FEATURE_BIT_MXCC_STREAM_RDY, false),
 #endif
     DEFINE_PROP_UNSIGNED("iu-version", SPARCCPU, env.def.iu_version, 0,
                          qdev_prop_uint64, target_ulong),

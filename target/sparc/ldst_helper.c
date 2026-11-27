@@ -857,6 +857,24 @@ uint64_t HELPER(ld_asi)(CPUSPARCState *env, target_ulong addr,
                               size);
             }
             break;
+        case 0x01c00100: /* MXCC stream source */
+        case 0x01c00200: /* MXCC stream destination */
+            /*
+             * mxcc-stream-rdy (set by the SPARCserver 600MP machine): the
+             * stream registers read back with RDY (bit 63) set. QEMU moves
+             * a stream block at once on the store, so an operation is
+             * always complete; Solaris 2.x polls RDY after its stream
+             * stores and spun forever on the 0 read before.
+             */
+            if (size == 8 && env->def.mxcc_version &&
+                (env->def.features & CPU_FEATURE_MXCC_STREAM_RDY)) {
+                ret = env->mxccregs[addr == 0x01c00100 ? 0 : 1] | (1ULL << 63);
+            } else {
+                qemu_log_mask(LOG_UNIMP,
+                              "%08x: unimplemented address, size: %d\n", addr,
+                              size);
+            }
+            break;
         case 0x01c00a00: /* MXCC control register */
             if (size == 8) {
                 ret = env->mxccregs[3];

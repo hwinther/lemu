@@ -130,6 +130,7 @@ struct sun4m_hwdef {
     bool esp_cdb_lun;           /* no IDENTIFY: the ESP's LUN from the CDB */
     bool mbus_mxcc;             /* an MXCC's registers in its MBus space */
     bool prom_config;           /* Sun's PROM: its configuration area */
+    bool mxcc_stream_rdy;       /* mxcc-stream-rdy: stream RDY reads 1 */
 };
 
 struct Sun4mMachineClass {
@@ -1181,7 +1182,8 @@ static bool sun4m_cpu_store_error(void *opaque, hwaddr addr, unsigned size,
 }
 
 static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
-                                uint64_t prom_addr, bool buserr_trap)
+                                uint64_t prom_addr, bool buserr_trap,
+                                bool mxcc_stream_rdy)
 {
     SPARCCPU *cpu;
     CPUSPARCState *env;
@@ -1196,6 +1198,10 @@ static DeviceState *cpu_devinit(const char *cpu_type, unsigned int id,
                              &error_abort);
     if (buserr_trap) {
         object_property_set_bool(OBJECT(cpu), "buserr-trap", true,
+                                 &error_abort);
+    }
+    if (mxcc_stream_rdy) {
+        object_property_set_bool(OBJECT(cpu), "mxcc-stream-rdy", true,
                                  &error_abort);
     }
     qdev_init_gpio_in_named(cpudev, cpu_set_irq, "pil", MAX_PILS);
@@ -1399,7 +1405,8 @@ static void sun4m_hw_init(MachineState *machine)
     /* init CPUs */
     for(i = 0; i < smp_cpus; i++) {
         cpus[i] = cpu_devinit(machine->cpu_type, i, hwdef->slavio_base,
-                              hwdef->sbus_bus_errors);
+                              hwdef->sbus_bus_errors,
+                              hwdef->mxcc_stream_rdy);
         /* With more CPUs, one gives another work without an interrupt */
         SPARC_CPU(cpus[i])->env.sunos_idle = sun4m_sunos_idle && smp_cpus == 1;
         SPARC_CPU(cpus[i])->env.solaris_idle = sun4m_solaris_idle &&
@@ -1944,6 +1951,13 @@ static void ss600mp_class_init(ObjectClass *oc, const void *data)
          * configuration area instead.
          */
         .prom_config = true,
+        /*
+         * Its boot PROM's root node has bcopy? (a block copy engine), so
+         * Solaris 2.x zeroes and copies pages with the MXCC's stream
+         * registers and then polls them for RDY (bit 63); QEMU completes
+         * a stream operation on the store.
+         */
+        .mxcc_stream_rdy = true,
         .nvram_machine_id = 0x71,
         .machine_id = ss600mp_id,
         /*
