@@ -207,10 +207,16 @@ struct CSState {
     int16_t fifo[CS_FIFO / 2];  /* taken, converted, not yet played */
     uint32_t fifo_len;      /* bytes in fifo; it ends at play_end */
     uint32_t buf_taken;     /* bytes taken from the current buffer */
-    int64_t pi_at;          /* PI is due then, or -1 */
+    int64_t pi_at;          /* PI is due then, CS_PI_AT_START, or -1 */
     int64_t pmi_at;         /* PMI is due then, or -1 */
     QEMUTimer *irq_timer;   /* raises them when they are due */
 };
+
+/*
+ * pi_at for a buffer moved from the next registers into empty current
+ * ones: its PI is due when the codec starts it, which isn't known yet
+ */
+#define CS_PI_AT_START INT64_MAX
 
 #define CS_RAP(s) ((s)->regs[CS_IAR] & CS_MAXDREG)
 #define CS_VER 0xa0
@@ -537,6 +543,17 @@ static void cs_play_feed(CSState *s, int64_t now)
             }
             cs_play_next(s);
             continue;
+        }
+        if (s->pi_at == CS_PI_AT_START) {
+            /*
+             * The codec gets to a buffer that was moved into the current
+             * registers when it was loaded: its PI then, and the pipe
+             * hasn't run empty
+             */
+            s->pi_at = MAX(s->play_end, now);
+            s->pmi_at = -1;
+            trace_cs4231_play_next(s->regs[CS_PVA], pc);
+            cs_play_irqs(s);
         }
         if (pc < unit_in) {
             /* a partial sample at the end of a buffer: skip it */
@@ -865,6 +882,10 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         was_on = s->play_running;
         s->regs[saddr] = val;
         s->buf_taken = 0;
+        if (val == 0 && s->pi_at == CS_PI_AT_START) {
+            /* a moved buffer dropped before the codec got to it */
+            s->pi_at = -1;
+        }
         cs_play_update(s);
         if (was_on && !s->play_running) {
             /* the count zeroed in the middle of a buffer: a stop */
@@ -876,7 +897,29 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         s->regs[saddr] = val;
         s->play_next = val != 0;
         now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        if (val == 0 && s->pi_at == CS_PI_AT_START) {
+            /* unloaded: also a buffer moved on before the codec got to it */
+            s->regs[CS_PC] = 0;
+            s->pi_at = -1;
+        }
         feed = s->play_next && s->regs[CS_PC] == 0 && now < s->play_end;
+        if (s->play_next && s->regs[CS_PC] == 0 && s->pi_at < 0) {
+            /*
+             * The current registers are empty and no PI is due: the pair
+             * moves into them at once, and the next registers wait for
+             * another buffer. Solaris loads two before GO; with one pair
+             * of registers the second replaced the first. The DMA engines
+             * Sun documents (DMA2, PCIO's ebus DMA) copy a next address
+             * into empty current registers this way. Nothing is taken and
+             * no PI comes before the codec asks for samples: PD stays clear
+             * and a PMI still due waits until it gets to this buffer.
+             */
+            s->regs[CS_PVA] = s->regs[CS_PNVA];
+            s->regs[CS_PC] = s->regs[CS_PNC];
+            s->buf_taken = 0;
+            s->play_next = false;
+            s->pi_at = CS_PI_AT_START;
+        }
         cs_play_update(s);
         /*
          * Loaded while the codec still plays the end of the last buffer:
