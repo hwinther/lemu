@@ -15,6 +15,7 @@ cs4231_capture_empty(void) "capture pipe empty"
 cs4231_capture_dma_error(uint32_t va, uint32_t count) "capture buffer unwritable at 0x%08x, %u bytes left"
 cs4231_capture_format(int freq, int channels, int fmt) "capture %d Hz, %d channels, format %d"
 cs4231_capture_silence(uint32_t got, uint32_t frames) "capture input had %u frames, %u filled with silence"
+cs4231_capture_input(const char *lsrc, unsigned lgain, unsigned lboost, const char *rsrc, unsigned rgain, unsigned rboost) "input left %s gain %u boost %u dB, right %s gain %u boost %u dB"
 
 # es1370.c
 es1370_frame_address_rd(int ch, uint32_t addr) "ch=%d addr=0x%08x"

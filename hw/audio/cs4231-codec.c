@@ -45,8 +45,15 @@
  * and filled the gaps with silence (a 400 Hz tone recorded at 390 Hz).
  * A tick's samples go to the DMA engine in CS4231_CAP_STEPS parts over
  * the tick, not at once.
- * The input voice is opened when capture first runs, not before. The
- * input gain and source (I0, I1) are not modelled.
+ * The input voice is opened when capture first runs, not before.
+ *
+ * Input gain: I0 (left, and mono) and I1 (right) set each channel's gain,
+ * 0 to 22.5 dB in 1.5 dB steps, and with the microphone chosen as the
+ * source, MGE adds 20 dB. Every recorded sample goes through it and is
+ * clipped to 16 bits before it is encoded. The machine has one audiodev
+ * input, plugged into the line, aux 1 and microphone inputs alike; the
+ * fourth source, the DAC's output mixed back in, is not modelled and
+ * records the audiodev's input too.
  *
  * The codec's own interrupt flags, INT in the status register and PI or
  * CI in I24, are set by the DMA engine with its interrupts, not by the
@@ -81,6 +88,12 @@
 #define CS_MODE2    0x40
 #define CS_ESI      11      /* error status and initialization */
 #define CS_ESI_PUR  0x40    /* playback underrun (in CS_ESI) */
+#define CS_LADC     0       /* left ADC input control */
+#define CS_RADC     1       /* right ADC input control */
+#define CS_ADC_SRC(v)  ((v) >> 6)   /* line, aux 1, microphone, loopback */
+#define CS_ADC_MIC  2
+#define CS_ADC_MGE  0x20    /* the microphone's 20 dB gain */
+#define CS_ADC_GAIN 0x0f    /* 1.5 dB steps */
 
 /* units a second: one sample of each channel, two for ADPCM */
 static uint64_t cs_play_rate(CS4231Codec *c)
@@ -437,6 +450,54 @@ static void cs_cap_format(CS4231Codec *c, int *fmt, int *channels)
     *channels = (val & 0x10) ? 2 : 1;
 }
 
+/* The input gain in 1/256: 256 * 10^(1.5 * gain / 20) */
+static const uint16_t cs_in_gain_q8[16] = {
+    256, 304, 362, 430, 511, 607, 722, 858,
+    1019, 1211, 1440, 1711, 2033, 2417, 2872, 3414,
+};
+
+static int32_t cs_in_factor(uint8_t adc)
+{
+    int32_t g = cs_in_gain_q8[adc & CS_ADC_GAIN];
+
+    if (CS_ADC_SRC(adc) == CS_ADC_MIC && (adc & CS_ADC_MGE)) {
+        g *= 10;
+    }
+    return g;
+}
+
+/* I0 and I1's gain on frames of recorded samples (mono: I0's) */
+static void cs_in_gain(CS4231Codec *c, int channels, int16_t *pcm,
+                       uint32_t frames)
+{
+    int32_t g[2] = {
+        cs_in_factor(c->dregs[CS_LADC]), cs_in_factor(c->dregs[CS_RADC]),
+    };
+    uint32_t i, n = frames * channels;
+
+    if (g[0] == 256 && g[1] == 256) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        int32_t v = (int32_t)pcm[i] * g[i % channels] / 256;
+
+        pcm[i] = MIN(MAX(v, INT16_MIN), INT16_MAX);
+    }
+}
+
+static void cs_trace_input(CS4231Codec *c)
+{
+    static const char *const src[4] = { "line", "aux1", "mic", "loopback" };
+    uint8_t l = c->dregs[CS_LADC], r = c->dregs[CS_RADC];
+
+    trace_cs4231_capture_input(src[CS_ADC_SRC(l)], l & CS_ADC_GAIN,
+                               CS_ADC_SRC(l) == CS_ADC_MIC &&
+                               (l & CS_ADC_MGE) ? 20 : 0,
+                               src[CS_ADC_SRC(r)], r & CS_ADC_GAIN,
+                               CS_ADC_SRC(r) == CS_ADC_MIC &&
+                               (r & CS_ADC_MGE) ? 20 : 0);
+}
+
 /* Encode frames of recorded samples into the capture format */
 static uint32_t cs_cap_encode(int fmt, int channels, const int16_t *pcm,
                               uint8_t *out, uint32_t frames)
@@ -515,6 +576,7 @@ static void cs_cap_record(CS4231Codec *c)
             trace_cs4231_capture_silence(got, frames - got);
             memset((uint8_t *)pcm + got * frame, 0, (frames - got) * frame);
         }
+        cs_in_gain(c, channels, pcm, frames);
         assert(c->cap_len + frames * frame <= CS4231_CAP_BLOCK);
         c->cap_frames += frames;
         due -= frames;
@@ -683,6 +745,13 @@ void cs4231_codec_write(CS4231Codec *c, int reg, uint32_t val)
         case CS4231_RDAC:
             c->dregs[rap] = val;
             cs_set_volume(c);
+            break;
+        case CS_LADC:
+        case CS_RADC:
+            c->dregs[rap] = val;
+            if (val != old) {
+                cs_trace_input(c);
+            }
             break;
         case CS4231_PFMT:
             c->dregs[rap] = val;
