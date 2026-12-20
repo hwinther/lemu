@@ -20,9 +20,9 @@
  *
  * Not implemented: ISDN (NT/TE), HDLC, the test commands and
  * non-contiguous time slots. The CS4215 is modelled as far as the format,
- * sample rate and output attenuation go. Recording reads the machine's
- * audiodev input, without the codec's input gain and source selection;
- * a backend without input (wav) records silence.
+ * sample rate, output attenuation and input gain go. Recording reads the
+ * machine's audiodev input, without the codec's source selection (line or
+ * microphone); a backend without input (wav) records silence.
  *
  * Copyright (c) 2026
  *
@@ -135,6 +135,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(DBRIState, SUN_DBRI)
 #define CS4215_DFR_LINEAR8  3
 #define CS4215_DFR_STEREO   (1 << 2)
 #define CS4215_VERSION  0x01
+/* data slots 7 and 8 (data[2], data[3]): input gain, 1.5 dB steps */
+#define CS4215_GAIN_MASK 0x0f
 
 /* Delay between a status change and the CPU seeing the interrupt */
 #define DBRI_IRQ_DELAY_NS (20 * 1000)
@@ -463,6 +465,23 @@ static void dbri_set_out_volume(DBRIState *s)
     }
 }
 
+/*
+ * The codec's input gain: 0 to 22.5 dB in 1.5 dB steps, set by the low
+ * nibbles of data slots 7 (left, and mono) and 8 (right). These are the
+ * factors in 1/256, 256 * 10^(1.5 * gain / 20).
+ */
+static const uint16_t dbri_in_gain_q8[16] = {
+    256, 304, 362, 430, 511, 607, 722, 858,
+    1019, 1211, 1440, 1711, 2033, 2417, 2872, 3414,
+};
+
+static int16_t dbri_in_gain(DBRIState *s, int ch, int16_t v)
+{
+    int32_t g = dbri_in_gain_q8[s->data[2 + ch] & CS4215_GAIN_MASK];
+
+    return MIN(MAX((int32_t)v * g / 256, INT16_MIN), INT16_MAX);
+}
+
 /* Slot 1 echoes the control word, slot 7 returns the version */
 static void dbri_report_fixed(DBRIState *s, int p, uint32_t val, int len)
 {
@@ -589,6 +608,11 @@ static void dbri_codec_frame(DBRIState *s)
         }
     } else {
         if (tx_has[4]) {
+            if ((s->data[2] ^ tx[6]) & CS4215_GAIN_MASK ||
+                (s->data[3] ^ tx[7]) & CS4215_GAIN_MASK) {
+                trace_sun_dbri_rec_gain(tx[6] & CS4215_GAIN_MASK,
+                                        tx[7] & CS4215_GAIN_MASK);
+            }
             memcpy(s->data, tx + 4, 4);
             trace_sun_dbri_data(s->data[0], s->data[1], s->data[2],
                                 s->data[3]);
@@ -864,14 +888,16 @@ static void dbri_out_fill(DBRIState *s, int avail)
 
 /*
  * Up to `n` bytes the codec recorded, in its format: what the input voice
- * has, then silence. The voice is read as the codec's own format, or as
- * native 16 bit samples for u-law and A-law, which are companded here.
+ * has, with the codec's input gain, then silence. The voice is read as the
+ * codec's own format, or as native 16 bit samples for u-law and A-law,
+ * which are companded here.
  */
 static void dbri_rec_fill(DBRIState *s, uint8_t *buf, uint32_t n)
 {
     int fmt = dbri_codec_format(s);
     bool companded = fmt == CS4215_DFR_ULAW || fmt == CS4215_DFR_ALAW;
     int bpf = dbri_bytes_per_frame(s);
+    int nch = dbri_codec_stereo(s) ? 2 : 1;
     uint32_t got = 0, i;
 
     if (s->voice_in && s->audio_be) {
@@ -884,11 +910,26 @@ static void dbri_rec_fill(DBRIState *s, uint8_t *buf, uint32_t n)
                                   (n - n % bpf) * 2);
             got = bytes / 2;
             for (i = 0; i < got; i++) {
-                buf[i] = fmt == CS4215_DFR_ULAW ? dbri_s16_to_ulaw(pcm[i]) :
-                                                  dbri_s16_to_alaw(pcm[i]);
+                int16_t v = dbri_in_gain(s, i % nch, pcm[i]);
+
+                buf[i] = fmt == CS4215_DFR_ULAW ? dbri_s16_to_ulaw(v) :
+                                                  dbri_s16_to_alaw(v);
             }
         } else {
             got = audio_be_read(s->audio_be, s->voice_in, buf, n - n % bpf);
+            if (fmt == CS4215_DFR_LINEAR16) {
+                for (i = 0; i + 1 < got; i += 2) {
+                    stw_be_p(buf + i, dbri_in_gain(s, i / 2 % nch,
+                                                   ldsw_be_p(buf + i)));
+                }
+            } else {
+                /* 8 bit linear: unsigned, 0x80 is zero */
+                for (i = 0; i < got; i++) {
+                    buf[i] = (dbri_in_gain(s, i % nch,
+                                           (buf[i] - 0x80) * 256) >> 8) +
+                             0x80;
+                }
+            }
         }
     }
     memset(buf + got, dbri_silence(s), n - got);
