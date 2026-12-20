@@ -26,7 +26,9 @@
  *   which counts), test intr_count and bh_active & bh_mask, exchange
  *   tq_scheduler and clear the global need_resched, here the word at
  *   offset 20 of the task too, as 2.0.35's do. The fake schedule puts the
- *   queue back and never clears need_resched. The cases are 2.2.14's.
+ *   queue back and never clears need_resched. The cases are 2.2.14's, and
+ *   one with another cmp, be and sethi before the queue test, whose be
+ *   does not go to a store of %g0: the queue test after it must be found.
  * - 2.4.27 and 2.6.8 (Debian 3.1, gcc 3.3): cpu_idle() tests need_resched
  *   (2.4: the word at offset 20; 2.6: TIF_NEED_RESCHED, 8, in the
  *   thread_info flags at offset 12), then pm_idle (NULL here, as on a
@@ -107,6 +109,7 @@ typedef struct IdleCase {
     bool bad_top;       /* the top of the loop doesn't test sparc_cpu_model */
     bool bad_schedule;  /* schedule doesn't start as Linux 2.0 or 2.2's */
     bool bad_test;      /* 2.4/2.6: need_resched test not to the call */
+    bool early_test;    /* 2.0: a test like the queue test before it */
     bool halts;
 } IdleCase;
 
@@ -325,7 +328,7 @@ static int write_loop(const IdleCase *c, uint32_t *code, int *tick)
          * the delay slot. The queue test is of a register set to 1: it
          * never goes on to clear need_resched.
          */
-        out = schedule + 29;
+        out = schedule + (c->early_test ? 33 : 29);
         EMIT(0x9de3bf78);                   /* save %sp, -136, %sp */
         EMIT(CALL(n, cpc));                 /* call allow_interrupts */
         EMIT(0x21000004);                   /*  sethi %hi(0x1000), %l0 */
@@ -350,13 +353,20 @@ static int write_loop(const IdleCase *c, uint32_t *code, int *tick)
         EMIT(0x98132044);                   /* or %o4, 0x44, %o4 */
         EMIT(0xc4030000);                   /* ld [%o4 + %g0], %g2 */
         EMIT(0xc4230000);                   /* st %g2, [%o4 + %g0] */
+        if (c->early_test) {
+            /* cmp, be and sethi, but the be goes to no store of %g0 */
+            EMIT(0x80a0a000);               /* cmp %g2, 0 */
+            EMIT(BR(BE, n, n + 3));
+            EMIT(0x13000004);               /*  sethi %hi(0x1000), %o1 */
+            EMIT(NOP);
+        }
         EMIT(0x9a102001);                   /* mov 1, %o5 */
         EMIT(0x80a36000);                   /* cmp %o5, 0 */
-        EMIT(BR(BE, n, schedule + 28));
+        EMIT(BR(BE, n, out - 1));
         EMIT(0x11000004);                   /*  sethi %hi(0x1000), %o0 */
         EMIT(BR(BA, n, out));
         EMIT(NOP);
-        g_assert_cmpint(n, ==, schedule + 28);
+        g_assert_cmpint(n, ==, out - 1);
         EMIT(0xc0222014);                   /* st %g0, [%o0 + 0x14] */
         g_assert_cmpint(n, ==, out);
         EMIT(0x81c7e008);                   /* ret */
@@ -635,6 +645,8 @@ int main(int argc, char **argv)
         { "2.0/other-schedule", "SS-5", L20, .psr = PSR_S_ET,
           .bad_schedule = true },
         { "2.0/tick", "SS-5", L20, .psr = PSR_S_ET, .tick = true },
+        { "2.0/second-test", "SS-5", L20, .psr = PSR_S_ET,
+          .early_test = true, .halts = true },
         /* Linux 2.4.27 (Debian 3.1): the need_resched word */
         { "2.4/idle", "SS-20", L24, .psr = PSR_S_ET, .halts = true },
         { "2.4/idle-ss10", "SS-10", L24, .psr = PSR_S_ET, .halts = true },
