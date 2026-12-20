@@ -347,11 +347,32 @@ static void cs_play_next(CSState *s)
         if (s->pi_at < 0) {
             s->pi_at = at;
         }
+        if (s->regs[CS_PC] == 0) {
+            /* the empty pair of cs_play_end_load: the pipe is empty then */
+            s->pmi_at = at;
+        }
         trace_cs4231_play_next(s->regs[CS_PVA], s->regs[CS_PC]);
     } else {
         s->pmi_at = at;
     }
     cs_play_irqs(s);
+}
+
+/*
+ * A next count of 0 written while no next buffer is loaded and the
+ * current one is still being taken: the APC loads the empty pair, and
+ * takes it at the end of the current buffer like any other: its PI
+ * (with PD) when the codec gets there, then PMI once that PI is
+ * cleared. Linux 2.2's driver writes the next address and count as 0
+ * when it has nothing more to play, and frees the last buffer only on
+ * a PI with PD and without PMI: a close, which waits for that, hung
+ * when the pipe just ran empty. Known limit: a last buffer that was all
+ * taken already (shorter than the codec's FIFO) gets no such PI.
+ */
+static bool cs_play_end_load(CSState *s)
+{
+    return cs_play_go(s) && !s->play_next && s->regs[CS_PC] != 0 &&
+           s->pi_at != CS_PI_AT_START;
 }
 
 static void cs_play_update(CSState *s)
@@ -716,9 +737,24 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         }
         break;
     case CS_PNC:
-        /* the count loads the next buffer; a count of 0 unloads it */
+        if (val != 0 && s->pi_at == CS_PI_AT_START && !s->play_next &&
+            s->regs[CS_PVA] == s->regs[CS_PNVA] && s->regs[CS_PC] == val) {
+            /*
+             * The buffer just moved into the current registers, written
+             * again before the codec got to it: it stays loaded once.
+             * Linux 2.2 loads its next buffer in the PI of the empty pair
+             * (cs_play_end_load), and on the PMI that follows writes the
+             * same address and count again.
+             */
+            s->regs[saddr] = val;
+            break;
+        }
+        /*
+         * The count loads the next buffer; a count of 0 unloads it, or
+         * loads an empty pair at the end of the current one
+         */
+        s->play_next = val != 0 || cs_play_end_load(s);
         s->regs[saddr] = val;
-        s->play_next = val != 0;
         now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         if (val == 0 && s->pi_at == CS_PI_AT_START) {
             /* unloaded: also a buffer moved on before the codec got to it */
