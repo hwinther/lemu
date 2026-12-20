@@ -578,9 +578,10 @@ bool sparc_linux_idle_schedule_20(CPUSPARCState *env, target_ulong addr,
             continue;
         }
         done = j + 1 + sextract32(w[j + 1], 0, 22);
+        /* another test that looks like it: the queue test may come later */
         if (done <= j + 2 || done >= LINUX_SCHED_WORDS ||
             !IS_ST_ZERO(w[done]) || INSN_RS1(w[done]) != INSN_RD(w[j + 2])) {
-            return false;
+            continue;
         }
         vars[3] = linux_sched_addr(w[j + 2], w[done]);
         return true;
