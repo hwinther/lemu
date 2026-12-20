@@ -1,5 +1,5 @@
 /*
- * QTest: the DBRI's registers on the SS-20 and the SPARCstation LX
+ * QTest: the DBRI's registers on the SS-10, the SS-20 and the SPARCstation LX
  *
  * The DBRI fetches its commands from a queue in memory through the IOMMU:
  * REG8 is the queue pointer, and the chip stops on a WAIT command with
@@ -14,6 +14,12 @@
  * and a JUMP) to its WAIT, goes on from there when REG0's P bit is set,
  * and stops on a queue it can't read. Nothing runs on the CPU.
  *
+ * The SS-10 has the DBRI but no codec on the board: its CS4215 is in the
+ * SpeakerBox, which the drivers find through PIO0 instead of PIO2 and
+ * address 8 bits later in the CHI frame. The codec test reads the codec's
+ * version (slot 7) through a fixed pipe at the cycle a driver uses on each
+ * machine and checks that it comes from there and not from 8 bits off.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -24,10 +30,18 @@ typedef struct {
     const char *machine;
     uint64_t dbri_base;         /* the registers, slot offset 0x10000 */
     uint64_t iommu_base;
+    uint32_t pins;              /* REG2 after reset: the sensed pins */
+    uint32_t codec_offset;      /* where the codec's slots start, in bits */
 } DbriCase;
 
-static const DbriCase ss20 = { "SS-20", 0xee0010000ULL, 0xfe0000000ULL };
-static const DbriCase lx = { "LX", 0x50010000ULL, 0x10000000ULL };
+/* PIO2 (codec on the board) or PIO0 (codec in the SpeakerBox), PIO1 */
+static const DbriCase ss10 = {
+    "SS-10", 0xef8010000ULL, 0xfe0000000ULL, 0x3, 8
+};
+static const DbriCase ss20 = {
+    "SS-20", 0xee0010000ULL, 0xfe0000000ULL, 0x6, 0
+};
+static const DbriCase lx = { "LX", 0x50010000ULL, 0x10000000ULL, 0x6, 0 };
 
 #define REG(c, n)               ((c)->dbri_base + (n) * 4)
 #define R0_RESET                0x00000001
@@ -40,6 +54,15 @@ static const DbriCase lx = { "LX", 0x50010000ULL, 0x10000000ULL };
 #define CMD_SDP                 0x50000000
 #define CMD_DTS                 0x70000000
 #define CMD_TEST                0xd0000000
+
+/* a fixed pipe that reports what it receives (SDP IRM), and its slot */
+#define SDP_FIXED               0x0000c000
+#define SDP_IRM_CHANGE          0x00040000
+#define DTS_VI                  0x00020000
+#define DTS_INS                 0x00008000
+#define R0_CHI_ACTIVE           0x00000010
+#define INTQ_VALID              0x80000000U
+#define INTR_FXDT               10
 
 #define IOMMU_CTRL(c)           ((c)->iommu_base + 0x0000)
 #define IOMMU_BASE(c)           ((c)->iommu_base + 0x0004)
@@ -55,6 +78,8 @@ static const DbriCase lx = { "LX", 0x50010000ULL, 0x10000000ULL };
 #define JUMP_PA                 0x300000
 #define JUMP_DVMA               0xfc011000U
 #define UNMAPPED_DVMA           0xfc020000U
+#define INTQ_PA                 0x400000
+#define INTQ_DVMA               0xfc030000U
 
 static QTestState *start(const DbriCase *c)
 {
@@ -67,10 +92,10 @@ static void test_registers(const void *opaque)
     QTestState *qts = start(c);
     int i;
 
-    /* PIO2 (codec on the board) and PIO1 (not in reset) read high */
+    /* the codec's presence pin and PIO1 (not in reset) read high */
     for (i = 0; i < 10; i++) {
         /* REG9 is the interrupt queue pointer, one word in */
-        uint32_t want = (i == 2) ? 0x6 : (i == 9) ? 0x4 : 0;
+        uint32_t want = (i == 2) ? c->pins : (i == 9) ? 0x4 : 0;
 
         g_assert_cmphex(qtest_readl(qts, REG(c, i)), ==, want);
     }
@@ -90,7 +115,7 @@ static void test_registers(const void *opaque)
     /* soft reset */
     qtest_writel(qts, REG(c, 0), R0_RESET);
     g_assert_cmphex(qtest_readl(qts, REG(c, 0)), ==, 0);
-    g_assert_cmphex(qtest_readl(qts, REG(c, 2)), ==, 0x6);
+    g_assert_cmphex(qtest_readl(qts, REG(c, 2)), ==, c->pins);
     g_assert_cmphex(qtest_readl(qts, REG(c, 3)), ==, 0);
 
     qtest_quit(qts);
@@ -166,9 +191,59 @@ static void test_command_queue(const void *opaque)
     qtest_quit(qts);
 }
 
+/*
+ * Pipe 19 receives 8 bits at `cycle` and reports them; the codec is in
+ * control mode (PIO3 not driven), where slot 7 holds its version. Returns
+ * the interrupt queue's first entry.
+ */
+static uint32_t read_slot7(const DbriCase *c, uint32_t cycle)
+{
+    QTestState *qts = start(c);
+    const uint32_t queue[] = {
+        CMD_IIQ, INTQ_DVMA,
+        CMD_SDP | SDP_IRM_CHANGE | SDP_FIXED | 19,
+        CMD_DTS | DTS_VI | DTS_INS | 19, (8 << 24) | (cycle << 14), 0,
+        CMD_WAIT,
+    };
+    uint32_t word;
+
+    qtest_writel(qts, IOMMU_BASE(c), IOPT_PA >> 4);
+    qtest_writel(qts, IOMMU_CTRL(c), IOMMU_CTRL_64M_ENAB);
+    map_page(qts, QUEUE_DVMA, QUEUE_PA);
+    map_page(qts, INTQ_DVMA, INTQ_PA);
+    put_words(qts, QUEUE_PA, queue, ARRAY_SIZE(queue));
+    qtest_writel(qts, REG(c, 8), QUEUE_DVMA);
+    /* the CHI starts: the codec's slots go out to the pipes */
+    qtest_writel(qts, REG(c, 0), R0_CHI_ACTIVE);
+    /* entry 0 of the block links to the next one: the first is at 1 */
+    word = qtest_readl(qts, INTQ_PA + 4);
+    qtest_quit(qts);
+    return word;
+}
+
+static void test_codec(const void *opaque)
+{
+    const DbriCase *c = opaque;
+    /* the version (1), bit reversed as a short pipe shifts it in */
+    const uint32_t version = INTQ_VALID | (19 << 24) | (INTR_FXDT << 20) |
+                             0x80;
+    uint32_t other = c->codec_offset ? 0 : 8;
+
+    g_assert_cmphex(read_slot7(c, c->codec_offset + 48), ==, version);
+    /* 8 bits off: slot 6 or 8 of the other layout, not the version */
+    g_assert_cmphex(read_slot7(c, other + 48), !=, version);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
+
+    qtest_add_data_func("/sun4m/dbri/registers/ss10", &ss10, test_registers);
+    qtest_add_data_func("/sun4m/dbri/command-queue/ss10", &ss10,
+                        test_command_queue);
+    qtest_add_data_func("/sun4m/dbri/codec/ss10", &ss10, test_codec);
+    qtest_add_data_func("/sun4m/dbri/codec/ss20", &ss20, test_codec);
+    qtest_add_data_func("/sun4m/dbri/codec/lx", &lx, test_codec);
 
     qtest_add_data_func("/sun4m/dbri/registers/ss20", &ss20, test_registers);
     qtest_add_data_func("/sun4m/dbri/registers/lx", &lx, test_registers);
