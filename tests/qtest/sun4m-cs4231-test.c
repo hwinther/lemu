@@ -1577,6 +1577,116 @@ static void test_capture_migrate(void)
     unlink(path);
 }
 
+/*
+ * Linux 2.2 ends with a zero next address and count, written in the PI
+ * of the last buffer, and frees that buffer on the next PI with PD and
+ * without PMI: the empty pair's, at the end. PMI after that PI.
+ */
+static void test_zero_end(void)
+{
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+    uint32_t csr;
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    t = wait_csr(qts, APC_PI, 100);
+    g_assert_cmpint(t, <=, 20);
+
+    /* In that PI: nothing more, a zero pair. It waits in the registers */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, 0);
+    qtest_writel(qts, APC_PNC, 0);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PD | APC_PM));
+
+    /* The end of the buffer: the pair's PI with PD, PMI not yet */
+    t = wait_csr(qts, APC_PI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_IP | APC_PD | APC_PMI), ==, APC_IP | APC_PD);
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & APC_PMI);
+
+    /* Cleared, and the zero pair written again: PMI, no other PI */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, 0);
+    qtest_writel(qts, APC_PNC, 0);
+    t = wait_csr(qts, APC_PMI, 20);
+    g_assert_cmpint(t, <=, 2);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_PI | APC_PM | APC_PD), ==, APC_PM | APC_PD);
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI | APC_IP));
+    qtest_quit(qts);
+}
+
+/*
+ * Linux 2.2 with more to play after an underrun: in the empty pair's PI
+ * it loads the next buffer, and on the PMI after it writes the same
+ * address and count again. The buffer plays once: its PI when the
+ * codec gets to it, PMI one buffer (100 ms) later, not two.
+ */
+static void test_zero_reload(void)
+{
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOPTE_TABLE + 4, ((BUF_RAM + BUF2_OFFSET) >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + BUF2_OFFSET, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, 0);
+    qtest_writel(qts, APC_PNC, 0);
+
+    /* The empty pair's PI: cleared first, PMI then; the next buffer */
+    wait_csr(qts, APC_PI, 300);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    /* On the PMI: the same pair again */
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+
+    /* Its PI, then the pipe empty one buffer later */
+    t = wait_csr(qts, APC_PI, 100);
+    g_assert_cmpint(t, <=, 20);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    t = wait_csr(qts, APC_PMI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI));
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1598,6 +1708,8 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/dma-error", test_dma_error);
     qtest_add_func("sun4m-cs4231/two-loads", test_two_loads);
     qtest_add_func("sun4m-cs4231/moved-unload", test_moved_unload);
+    qtest_add_func("sun4m-cs4231/zero-end", test_zero_end);
+    qtest_add_func("sun4m-cs4231/zero-reload", test_zero_reload);
     qtest_add_func("sun4m-cs4231/capture", test_capture);
     qtest_add_func("sun4m-cs4231/capture-halt", test_capture_halt);
     qtest_add_func("sun4m-cs4231/capture-formats", test_capture_formats);
