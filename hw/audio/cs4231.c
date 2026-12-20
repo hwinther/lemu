@@ -93,8 +93,18 @@
  * dropped, and nothing of the failed read is played. The APC does not
  * read the same address again on every audio callback.
  *
- * Capture is not done: its registers keep what is written, and the
- * capture pipe always reads as empty.
+ * Capture works the same way with the capture registers: a next buffer
+ * loaded while the current one is empty moves into it at once (the next
+ * registers are free again, CD), and the codec's samples are written to
+ * the current buffer as it records them. When it is full the next one
+ * moves in, with CI; with none loaded the pipe runs empty, with CMI, and
+ * what the codec records is dropped until another buffer is loaded. A
+ * moved buffer's CI comes when its first sample is written: NetBSD and
+ * Linux load two buffers before capture starts and count a CI with the
+ * next registers free as a full buffer. CI and CMI set the codec's CI
+ * in I24 and INT, which Linux needs. The capture DMA off, or CEN off
+ * while the capture DMA is paused (NetBSD's halt), drops the buffers. A
+ * buffer the APC cannot write stops the capture DMA with EI.
  *
  * The codec itself, its registers, formats and volume and the playback
  * clock with the FIFO the APC fills, is in cs4231-codec.c.
@@ -120,6 +130,10 @@
 
 /* APC registers, as offset / 4; 0-3 are the codec's */
 #define CS_CSR      4       /* APC control and status */
+#define CS_CVA      8       /* capture address */
+#define CS_CC       9       /* capture count */
+#define CS_CNVA     10      /* next capture address */
+#define CS_CNC      11      /* next capture count */
 #define CS_PVA      12      /* playback address */
 #define CS_PC       13      /* playback count */
 #define CS_PNVA     14      /* next playback address */
@@ -170,6 +184,8 @@ struct CSState {
     int64_t pi_at;          /* PI is due then, CS_PI_AT_START, or -1 */
     int64_t pmi_at;         /* PMI is due then, or -1 */
     QEMUTimer *irq_timer;   /* raises them when they are due */
+    bool cap_next;          /* the next capture registers are loaded */
+    bool cap_moved;         /* the current one moved in, its CI not yet */
 };
 
 /*
@@ -205,6 +221,11 @@ static bool cs_play_fetch(CSState *s)
     return cs_play_go(s) && cs4231_codec_pen(&s->codec);
 }
 
+static bool cs_cap_go(CSState *s)
+{
+    return (s->regs[CS_CSR] & (APC_CDMA_GO | APC_CPAUSE)) == APC_CDMA_GO;
+}
+
 /* There is a buffer to play, or one to take. */
 static bool cs_play_active(CSState *s)
 {
@@ -234,7 +255,16 @@ static uint32_t cs_read_csr(CSState *s)
     if (!cs_play_go(s)) {
         csr |= APC_PM;
     }
-    return csr | APC_CM | APC_CD;
+    if (!s->cap_next) {
+        csr |= APC_CD;
+        if (s->regs[CS_CC] == 0) {
+            csr |= APC_CM;
+        }
+    }
+    if (!cs_cap_go(s)) {
+        csr |= APC_CM;
+    }
+    return csr;
 }
 
 static void cs_update_irq(CSState *s)
@@ -444,6 +474,88 @@ static uint32_t cs_play_back(CSState *s)
     return MIN(ahead * unit_in, s->buf_taken);
 }
 
+/* Capture runs while the DMA is on and not paused, and CEN is set */
+static void cs_cap_update(CSState *s)
+{
+    cs4231_codec_capture_run(&s->codec,
+                             cs_cap_go(s) && cs4231_codec_cen(&s->codec));
+}
+
+static void cs_cap_irq(CSState *s, uint32_t bit)
+{
+    s->regs[CS_CSR] |= bit;
+    cs4231_codec_capture_irq(&s->codec);
+    cs_update_irq(s);
+}
+
+/* The driver stopped capture: drop the buffers */
+static void cs_cap_abort(CSState *s)
+{
+    s->regs[CS_CC] = 0;
+    s->cap_next = false;
+    s->cap_moved = false;
+}
+
+/* The current capture buffer is full: the next one moves in, or none */
+static void cs_cap_next(CSState *s)
+{
+    if (s->cap_next) {
+        s->regs[CS_CVA] = s->regs[CS_CNVA];
+        s->regs[CS_CC] = s->regs[CS_CNC];
+        s->cap_next = false;
+        trace_cs4231_capture_next(s->regs[CS_CVA], s->regs[CS_CC]);
+        cs_cap_irq(s, APC_CI);
+    } else {
+        trace_cs4231_capture_empty();
+        cs_cap_irq(s, APC_CMI);
+    }
+}
+
+/*
+ * The codec recorded len bytes: write them to the capture buffers. The
+ * write is a DMA outside an MMIO access of the chip; mark the device
+ * busy, as the memory core does for one, so a buffer on the chip's own
+ * registers cannot reset it in the middle.
+ */
+static void cs_capture(void *opaque, const uint8_t *data, uint32_t len)
+{
+    CSState *s = opaque;
+    MemReentrancyGuard *g = &DEVICE(s)->mem_reentrancy_guard;
+    bool busy = g->engaged_in_io;
+    uint32_t n;
+
+    g->engaged_in_io = true;
+    while (len && cs_cap_go(s)) {
+        if (s->regs[CS_CC] == 0) {
+            /* the pipe is empty: the samples are lost */
+            break;
+        }
+        if (s->cap_moved) {
+            /* the codec gets to a buffer moved in when it was loaded */
+            s->cap_moved = false;
+            trace_cs4231_capture_next(s->regs[CS_CVA], s->regs[CS_CC]);
+            cs_cap_irq(s, APC_CI);
+        }
+        n = MIN(len, s->regs[CS_CC]);
+        if (dma_memory_write(cs_dma_as(s), s->regs[CS_CVA], data, n,
+                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            trace_cs4231_capture_dma_error(s->regs[CS_CVA], s->regs[CS_CC]);
+            cs_cap_abort(s);
+            s->regs[CS_CSR] |= APC_EI;
+            cs_update_irq(s);
+            break;
+        }
+        s->regs[CS_CVA] += n;
+        s->regs[CS_CC] -= n;
+        data += n;
+        len -= n;
+        if (s->regs[CS_CC] == 0) {
+            cs_cap_next(s);
+        }
+    }
+    g->engaged_in_io = busy;
+}
+
 /* The codec's register reg was written: what it means for the APC */
 static void cs_reg_written(void *opaque, int reg, uint8_t old)
 {
@@ -452,6 +564,7 @@ static void cs_reg_written(void *opaque, int reg, uint8_t old)
     switch (reg) {
     case CS4231_PFMT:
         cs_play_update(s);
+        cs_cap_update(s);
         break;
     case CS4231_ICONF:
         if ((old & CS4231_PEN) && !cs4231_codec_pen(&s->codec) &&
@@ -462,6 +575,17 @@ static void cs_reg_written(void *opaque, int reg, uint8_t old)
             cs_play_irqs(s);
         }
         cs_play_update(s);
+        if ((old & CS4231_CEN) && !cs4231_codec_cen(&s->codec) &&
+            (s->regs[CS_CSR] & APC_CPAUSE) &&
+            (s->regs[CS_CC] != 0 || s->cap_next)) {
+            /* NetBSD's halt of a capture; see the top */
+            cs_cap_abort(s);
+        }
+        cs_cap_update(s);
+        break;
+    case CS4231_MODE:
+    case CS4231_CFMT:
+        cs_cap_update(s);
         break;
     }
 }
@@ -469,6 +593,7 @@ static void cs_reg_written(void *opaque, int reg, uint8_t old)
 static const CS4231CodecOps cs_codec_ops = {
     .reg_written = cs_reg_written,
     .play_feed = cs_play_feed,
+    .capture = cs_capture,
 };
 
 static void cs_reset(DeviceState *d)
@@ -481,6 +606,8 @@ static void cs_reset(DeviceState *d)
     s->buf_taken = 0;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->cap_next = false;
+    s->cap_moved = false;
     timer_del(s->irq_timer);
     cs_play_update(s);
 }
@@ -517,7 +644,7 @@ static void cs_mem_write(void *opaque, hwaddr addr,
 {
     CSState *s = opaque;
     uint32_t saddr, csr;
-    bool was_go, was_on, feed;
+    bool was_go, was_cgo, was_on, feed;
     int64_t now;
 
     saddr = addr >> 2;
@@ -530,10 +657,12 @@ static void cs_mem_write(void *opaque, hwaddr addr,
     case CS_CSR:
         csr = s->regs[CS_CSR];
         was_go = csr & APC_PDMA_GO;
+        was_cgo = csr & APC_CDMA_GO;
         if (val & APC_RESET) {
             cs_reset(DEVICE(s));
             csr = 0;
             was_go = false;
+            was_cgo = false;
         }
         /* 1s clear the interrupt bits; the read only bits are not kept */
         csr = (csr & APC_INTS & ~val) | (val & APC_RW);
@@ -542,9 +671,30 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             /* playback DMA off: drop what it still had */
             cs_play_abort(s);
         }
+        if (was_cgo && !(csr & APC_CDMA_GO)) {
+            /* capture DMA off: drop its buffers */
+            cs_cap_abort(s);
+        }
         cs_play_update(s);
+        cs_cap_update(s);
         /* a PMI may have waited for this PI to be cleared */
         cs_play_irqs(s);
+        break;
+    case CS_CNC:
+        /* as the playback's next count, without a clock to wait for */
+        s->regs[saddr] = val;
+        s->cap_next = val != 0;
+        if (val == 0 && s->cap_moved) {
+            /* unloaded: also a buffer moved in that got no sample yet */
+            s->regs[CS_CC] = 0;
+            s->cap_moved = false;
+        }
+        if (s->cap_next && s->regs[CS_CC] == 0) {
+            s->regs[CS_CVA] = s->regs[CS_CNVA];
+            s->regs[CS_CC] = s->regs[CS_CNC];
+            s->cap_next = false;
+            s->cap_moved = true;
+        }
         break;
     case CS_PVA:
         s->regs[saddr] = val;
@@ -631,6 +781,8 @@ static int cs_pre_load(void *opaque)
     s->buf_taken = 0;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->cap_next = false;
+    s->cap_moved = false;
     return 0;
 }
 
@@ -644,6 +796,7 @@ static int cs_post_load(void *opaque, int version_id)
     }
     cs4231_codec_post_load(&s->codec);
     cs_play_update(s);
+    cs_cap_update(s);
     /* a PI or PMI still due: set the timer again */
     cs_play_irqs(s);
     return 0;
@@ -697,6 +850,26 @@ static const VMStateDescription vmstate_cs4231_fifo = {
     }
 };
 
+/* A loaded next capture buffer, or a moved one still due its CI */
+static bool cs_capture_needed(void *opaque)
+{
+    CSState *s = opaque;
+
+    return s->cap_next || s->cap_moved;
+}
+
+static const VMStateDescription vmstate_cs4231_capture = {
+    .name = "cs4231/capture",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cs_capture_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(cap_next, CSState),
+        VMSTATE_BOOL(cap_moved, CSState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 /*
  * The stream is the one from before the codec was split out: the sixteen
  * registers (the codec's four, then the APC's) and the codec's indirect
@@ -719,6 +892,7 @@ static const VMStateDescription vmstate_cs4231 = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_cs4231_irqs,
         &vmstate_cs4231_fifo,
+        &vmstate_cs4231_capture,
         NULL
     }
 };
@@ -744,6 +918,7 @@ static void cs4231_finalize(Object *obj)
     CSState *s = CS4231(obj);
 
     timer_free(s->irq_timer);
+    cs4231_codec_finalize(&s->codec);
 }
 
 static void cs4231_realize(DeviceState *dev, Error **errp)

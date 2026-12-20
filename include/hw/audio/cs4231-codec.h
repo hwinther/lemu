@@ -33,6 +33,9 @@
 #define CS4231_FIFO     16384           /* bytes: > 50 ms at 48 kHz stereo */
 #define CS4231_DREGS    32
 #define CS4231_DRAIN_NS (200 * SCALE_MS) /* well past the 50 ms taken ahead */
+#define CS4231_CAP_TICK_NS (10 * SCALE_MS) /* the capture clock's tick */
+#define CS4231_CAP_STEPS   10              /* DMA writes a tick */
+#define CS4231_CAP_BLOCK   2048            /* bytes: > a tick at 48 kHz */
 
 /* The codec's own registers, as offset / 4 */
 #define CS4231_IAR      0       /* index */
@@ -48,9 +51,12 @@
 #define CS4231_ICONF    9       /* interface configuration */
 #define CS4231_MODE     12      /* mode and ID */
 #define CS4231_IRQSTAT  24      /* alternate feature status: PI, CI, TI */
+#define CS4231_CFMT     28      /* capture format (mode 2) */
 
 #define CS4231_PEN      0x01    /* playback on (in CS4231_ICONF) */
+#define CS4231_CEN      0x02    /* capture on (in CS4231_ICONF) */
 #define CS4231_IRQ_PI   0x10    /* playback interrupt (in CS4231_IRQSTAT) */
+#define CS4231_IRQ_CI   0x20    /* capture interrupt */
 #define CS4231_IRQ_ALL  0x70    /* PI, CI and TI */
 #define CS4231_INT      0x01    /* an interrupt flag is set (STATUS) */
 
@@ -70,6 +76,8 @@ typedef struct CS4231CodecOps {
     void (*reg_written)(void *opaque, int reg, uint8_t old);
     /* the audiodev wants samples: take them into the FIFO, if running */
     void (*play_feed)(void *opaque, int64_t now);
+    /* the codec recorded len bytes, in the capture format */
+    void (*capture)(void *opaque, const uint8_t *data, uint32_t len);
 } CS4231CodecOps;
 
 /*
@@ -77,6 +85,12 @@ typedef struct CS4231CodecOps {
  * The DMA engine takes samples from guest memory into the FIFO ahead of
  * the codec's clock; the codec plays them into the audiodev when the
  * clock gets to them. See cs4231.c for the APC's side of this.
+ *
+ * Capture runs on its own clock while the DMA engine has it on: every
+ * CS4231_CAP_TICK_NS the codec records what the audiodev's input has
+ * for that tick, hands it to the DMA engine in CS4231_CAP_STEPS parts
+ * over the tick, and silence for what it lacks (a backend without input
+ * records silence), and hands it to the DMA engine in the capture format.
  */
 struct CS4231Codec {
     uint32_t regs[CS4231_REGS];
@@ -95,10 +109,23 @@ struct CS4231Codec {
     int64_t play_end;       /* what was taken has been played by then */
     int16_t fifo[CS4231_FIFO / 2];  /* taken, converted, not yet played */
     uint32_t fifo_len;      /* bytes in fifo; it ends at play_end */
+    SWVoiceIn *voice_in;    /* opened when capture first runs */
+    bool in_failed;         /* the backend has no input: record silence */
+    uint32_t in_cfg;        /* the voice_in's format, channels and rate */
+    bool cap_running;       /* the capture clock runs */
+    uint64_t cap_ticks;     /* capture clock ticks since it started */
+    uint64_t cap_frames;    /* recorded since it started */
+    int64_t cap_tick_at;    /* QEMU_CLOCK_VIRTUAL ns of this tick */
+    int cap_step;           /* of the tick's CS4231_CAP_STEPS */
+    uint32_t cap_len;       /* bytes recorded in this tick */
+    uint32_t cap_done;      /* of them given to the DMA engine */
+    uint8_t cap_block[CS4231_CAP_BLOCK];
+    QEMUTimer *cap_timer;   /* the capture clock */
 };
 
 void cs4231_codec_init(CS4231Codec *c, const CS4231CodecOps *ops,
                        void *opaque);
+void cs4231_codec_finalize(CS4231Codec *c);
 void cs4231_codec_realize(CS4231Codec *c);
 void cs4231_codec_reset(CS4231Codec *c);
 uint32_t cs4231_codec_read(CS4231Codec *c, int reg);
@@ -108,6 +135,12 @@ void cs4231_codec_write(CS4231Codec *c, int reg, uint32_t val);
 bool cs4231_codec_pen(CS4231Codec *c);
 /* Set the codec's flags for a playback interrupt: PI in I24, and INT */
 void cs4231_codec_play_irq(CS4231Codec *c);
+/* Capture is on in the codec (CEN) */
+bool cs4231_codec_cen(CS4231Codec *c);
+/* Set the codec's flags for a capture interrupt: CI in I24, and INT */
+void cs4231_codec_capture_irq(CS4231Codec *c);
+/* The DMA engine takes what the codec records, or stops taking it */
+void cs4231_codec_capture_run(CS4231Codec *c, bool on);
 
 /* Playback clock: the DMA engine has something to play, or not */
 void cs4231_codec_play_run(CS4231Codec *c, bool run, int64_t now);

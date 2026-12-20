@@ -33,9 +33,25 @@
  * are taken from guest memory, and raises its own interrupts; the codec
  * plays what was taken into the audiodev at its rate.
  *
- * The codec's own interrupt flags, INT in the status register and PI in
- * I24, are set by the DMA engine with its playback interrupts, not by the
- * codec's playback counter (I14/I15, IEN in I10), which is not modelled.
+ * Capture: while the DMA engine has capture on (and CEN is set in I9),
+ * a clock in the codec records every CS4231_CAP_TICK_NS what the
+ * audiodev's input voice has for that time, at the playback rate (I8;
+ * the CS4231 has one sample clock) in the capture format (I28 in mode
+ * 2, I8 in mode 1), and silence for what the voice lacks: a backend
+ * without input records silence, as a machine with nothing plugged in.
+ * The clock counts ticks, not time: a tick that comes late records one
+ * tick's worth, as the backend, whose timer is late then too, fills the
+ * voice with one period's worth. Counting time instead outran the input
+ * and filled the gaps with silence (a 400 Hz tone recorded at 390 Hz).
+ * A tick's samples go to the DMA engine in CS4231_CAP_STEPS parts over
+ * the tick, not at once.
+ * The input voice is opened when capture first runs, not before. The
+ * input gain and source (I0, I1) are not modelled.
+ *
+ * The codec's own interrupt flags, INT in the status register and PI or
+ * CI in I24, are set by the DMA engine with its interrupts, not by the
+ * codec's sample counters (I14/I15, I30/I31, IEN in I10), which are not
+ * modelled.
  * A write to I24 clears the flags written as 0, and INT when none is
  * left; a write to the status register clears them all.
  */
@@ -66,9 +82,20 @@ bool cs4231_codec_pen(CS4231Codec *c)
     return c->dregs[CS4231_ICONF] & CS4231_PEN;
 }
 
+bool cs4231_codec_cen(CS4231Codec *c)
+{
+    return c->dregs[CS4231_ICONF] & CS4231_CEN;
+}
+
 void cs4231_codec_play_irq(CS4231Codec *c)
 {
     c->dregs[CS4231_IRQSTAT] |= CS4231_IRQ_PI;
+    c->regs[CS4231_STATUS] |= CS4231_INT;
+}
+
+void cs4231_codec_capture_irq(CS4231Codec *c)
+{
+    c->dregs[CS4231_IRQSTAT] |= CS4231_IRQ_CI;
     c->regs[CS4231_STATUS] |= CS4231_INT;
 }
 
@@ -333,6 +360,261 @@ static void cs_play_setup(CS4231Codec *c)
     cs_set_volume(c);
 }
 
+/* G.711 encoders, after Sun's public domain g711.c */
+static uint8_t cs_seg(int v, const int *end)
+{
+    uint8_t seg;
+
+    for (seg = 0; seg < 8 && v > end[seg]; seg++) {
+        /* find the segment */
+    }
+    return seg;
+}
+
+static uint8_t cs_enc_ulaw(int16_t pcm)
+{
+    static const int end[8] = {
+        0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff, 0x1fff
+    };
+    int v = pcm >> 2, mask;
+    uint8_t seg;
+
+    if (v < 0) {
+        v = -v;
+        mask = 0x7f;
+    } else {
+        mask = 0xff;
+    }
+    v = MIN(v, 8159) + 0x21;
+    seg = cs_seg(v, end);
+    if (seg >= 8) {
+        return 0x7f ^ mask;
+    }
+    return ((seg << 4) | ((v >> (seg + 1)) & 0x0f)) ^ mask;
+}
+
+static uint8_t cs_enc_alaw(int16_t pcm)
+{
+    static const int end[8] = {
+        0x1f, 0x3f, 0x7f, 0xff, 0x1ff, 0x3ff, 0x7ff, 0xfff
+    };
+    int v = pcm >> 3, mask;
+    uint8_t seg, aval;
+
+    if (v >= 0) {
+        mask = 0xd5;
+    } else {
+        mask = 0x55;
+        v = -v - 1;
+    }
+    seg = cs_seg(v, end);
+    if (seg >= 8) {
+        return 0x7f ^ mask;
+    }
+    aval = seg << 4;
+    aval |= seg < 2 ? (v >> 1) & 0x0f : (v >> seg) & 0x0f;
+    return aval ^ mask;
+}
+
+/* The capture format and channels: I28 in mode 2, else I8's */
+static void cs_cap_format(CS4231Codec *c, int *fmt, int *channels)
+{
+    bool mode2 = c->dregs[CS4231_MODE] & CS_MODE2;
+    uint8_t val = c->dregs[mode2 ? CS4231_CFMT : CS4231_PFMT];
+
+    *fmt = (val >> 5) & (mode2 ? 7 : 3);
+    *channels = (val & 0x10) ? 2 : 1;
+}
+
+/* Encode frames of recorded samples into the capture format */
+static uint32_t cs_cap_encode(int fmt, int channels, const int16_t *pcm,
+                              uint8_t *out, uint32_t frames)
+{
+    uint32_t i, n = frames * channels;
+
+    switch (fmt) {
+    case CS4231_FMT_U8:
+        for (i = 0; i < n; i++) {
+            out[i] = (pcm[i] >> 8) + 128;
+        }
+        return n;
+    case CS4231_FMT_ULAW:
+        for (i = 0; i < n; i++) {
+            out[i] = cs_enc_ulaw(pcm[i]);
+        }
+        return n;
+    case CS4231_FMT_ALAW:
+        for (i = 0; i < n; i++) {
+            out[i] = cs_enc_alaw(pcm[i]);
+        }
+        return n;
+    case CS4231_FMT_S16LE:
+        for (i = 0; i < n; i++) {
+            stw_le_p(out + 2 * i, pcm[i]);
+        }
+        return 2 * n;
+    case CS4231_FMT_S16BE:
+        for (i = 0; i < n; i++) {
+            stw_be_p(out + 2 * i, pcm[i]);
+        }
+        return 2 * n;
+    default:
+        /* ADPCM and the reserved formats: a byte a channel per two frames */
+        memset(out, 0, frames / 2 * channels);
+        return frames / 2 * channels;
+    }
+}
+
+/* The capture clock: record what is due, from the input voice or silence */
+/* The input voice's samples for one tick, encoded into cap_block */
+static void cs_cap_record(CS4231Codec *c)
+{
+    int16_t pcm[512];
+    uint64_t due;
+    int fmt, channels;
+
+    cs_cap_format(c, &fmt, &channels);
+    c->cap_ticks++;
+    due = muldiv64(c->cap_ticks * CS4231_CAP_TICK_NS, c->play_freq,
+                   NANOSECONDS_PER_SECOND) - c->cap_frames;
+    c->cap_len = 0;
+    c->cap_done = 0;
+    while (due) {
+        uint32_t frames = MIN(due, ARRAY_SIZE(pcm) / channels);
+        uint32_t frame = channels * 2, got = 0;
+
+        if (fmt == CS4231_FMT_ADPCM) {
+            /* whole bytes: an odd frame waits for the next tick */
+            frames &= ~1U;
+        }
+        if (!frames) {
+            break;
+        }
+        /* a read stops at the end of the backend's ring: read on */
+        while (c->voice_in && got < frames) {
+            size_t r = audio_be_read(c->audio_be, c->voice_in,
+                                     (uint8_t *)pcm + got * frame,
+                                     (frames - got) * frame);
+            if (r < frame) {
+                break;
+            }
+            got += r / frame;
+        }
+        if (got < frames) {
+            trace_cs4231_capture_silence(got, frames - got);
+            memset((uint8_t *)pcm + got * frame, 0, (frames - got) * frame);
+        }
+        assert(c->cap_len + frames * frame <= CS4231_CAP_BLOCK);
+        c->cap_frames += frames;
+        due -= frames;
+        c->cap_len += cs_cap_encode(fmt, channels, pcm,
+                                    c->cap_block + c->cap_len, frames);
+    }
+}
+
+/*
+ * The capture clock. Each tick records what the input has for it; the
+ * DMA engine gets it in CS4231_CAP_STEPS parts over the tick, as the
+ * codec's FIFO would fill, so a driver with buffers shorter than a tick
+ * (Solaris 8 and 9: 1,096 bytes, 5.7 ms at 48 kHz) can load the next
+ * one in time. The next tick comes CS4231_CAP_TICK_NS after this one
+ * began, even when it began late (see the top).
+ */
+static void cs_cap_tick(void *opaque)
+{
+    CS4231Codec *c = opaque;
+    int fmt, channels;
+    uint32_t unit, upto;
+
+    if (!c->cap_running) {
+        return;
+    }
+    if (c->cap_step == 0) {
+        c->cap_tick_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        cs_cap_record(c);
+    }
+    cs_cap_format(c, &fmt, &channels);
+    unit = fmt == CS4231_FMT_ADPCM ? 1 :
+           channels * (fmt == CS4231_FMT_S16LE || fmt == CS4231_FMT_S16BE ?
+                       2 : 1);
+    c->cap_step++;
+    upto = c->cap_len * c->cap_step / CS4231_CAP_STEPS;
+    upto -= upto % unit;
+    if (c->cap_step == CS4231_CAP_STEPS) {
+        upto = c->cap_len;
+    }
+    if (upto > c->cap_done) {
+        uint32_t from = c->cap_done;
+
+        c->cap_done = upto;
+        c->ops->capture(c->opaque, c->cap_block + from, upto - from);
+    }
+    if (!c->cap_running) {
+        return;
+    }
+    if (c->cap_step == CS4231_CAP_STEPS) {
+        c->cap_step = 0;
+    }
+    timer_mod(c->cap_timer, c->cap_tick_at + (c->cap_step ?
+              CS4231_CAP_TICK_NS * c->cap_step / CS4231_CAP_STEPS :
+              CS4231_CAP_TICK_NS));
+}
+
+/* the capture clock pulls what the input voice has */
+static void cs_in_callback(void *opaque, int avail)
+{
+}
+
+void cs4231_codec_capture_run(CS4231Codec *c, bool on)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int fmt, channels;
+    uint32_t cfg;
+
+    if (!on) {
+        if (c->cap_running) {
+            c->cap_running = false;
+            timer_del(c->cap_timer);
+            if (c->voice_in) {
+                audio_be_set_active_in(c->audio_be, c->voice_in, false);
+            }
+        }
+        return;
+    }
+    cs_cap_format(c, &fmt, &channels);
+    cfg = fmt | channels << 4 | (uint32_t)c->play_freq << 8;
+    if (c->audio_be && !c->in_failed &&
+        (!c->voice_in || c->in_cfg != cfg)) {
+        struct audsettings as = {
+            .freq = c->play_freq,
+            .nchannels = channels,
+            .fmt = AUDIO_FORMAT_S16,
+            .big_endian = HOST_BIG_ENDIAN,
+        };
+
+        trace_cs4231_capture_format(as.freq, as.nchannels, fmt);
+        c->voice_in = audio_be_open_in(c->audio_be, c->voice_in,
+                                       "cs4231.capture", c, cs_in_callback,
+                                       &as);
+        /* no input in this backend: don't ask again until a reset */
+        c->in_failed = !c->voice_in;
+    }
+    if (c->voice_in) {
+        audio_be_set_active_in(c->audio_be, c->voice_in, true);
+    }
+    if (!c->cap_running || c->in_cfg != cfg) {
+        /* the clock starts now, also after a change of format or rate */
+        c->cap_running = true;
+        c->cap_ticks = 0;
+        c->cap_frames = 0;
+        c->cap_step = 0;
+        c->cap_len = 0;
+        c->cap_done = 0;
+        timer_mod(c->cap_timer, now + CS4231_CAP_TICK_NS);
+    }
+    c->in_cfg = cfg;
+}
+
 void cs4231_codec_reset(CS4231Codec *c)
 {
     memset(c->regs, 0, sizeof(c->regs));
@@ -343,6 +625,8 @@ void cs4231_codec_reset(CS4231Codec *c)
     c->play_drain = 0;
     c->play_end = 0;
     c->fifo_len = 0;
+    cs4231_codec_capture_run(c, false);
+    c->in_failed = false;
     cs_play_setup(c);
 }
 
@@ -422,6 +706,7 @@ void cs4231_codec_post_load(CS4231Codec *c)
 
     c->play_running = false;
     c->play_drain = 0;
+    c->cap_running = false;
     /* it compares the layout with the defaults here and would empty it */
     cs_play_setup(c);
     c->fifo_len = fifo_len;
@@ -437,6 +722,13 @@ void cs4231_codec_init(CS4231Codec *c, const CS4231CodecOps *ops,
 {
     c->ops = ops;
     c->opaque = opaque;
+    c->cap_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, cs_cap_tick, c);
+}
+
+/* Also of an instance that was never realized (device-list-properties) */
+void cs4231_codec_finalize(CS4231Codec *c)
+{
+    timer_free(c->cap_timer);
 }
 
 /*
