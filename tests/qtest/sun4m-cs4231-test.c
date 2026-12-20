@@ -14,6 +14,9 @@
  * soon as the pipe is empty: a wav file with the right values for exactly
  * the length of the two buffers.
  *
+ * The capture cases at the end record the audiodev's input (silence from
+ * -audiodev none) through the APC's capture registers.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -1186,6 +1189,346 @@ static void test_moved_unload(void)
     qtest_quit(qts);
 }
 
+/*
+ * Capture. The codec records the machine's audiodev input; -audiodev none
+ * gives silence at the codec's rate, which each format encodes as one
+ * byte value. The buffers are filled with CAP_FILL first, so what the APC
+ * wrote, and where it stopped, can be read back.
+ */
+#define APC_CVA         (CS_BASE + 0x20)
+#define APC_CC          (CS_BASE + 0x24)
+#define APC_CNVA        (CS_BASE + 0x28)
+#define APC_CNC         (CS_BASE + 0x2c)
+#define APC_CI          0x00200000
+#define APC_CIE         0x00020000
+#define APC_CM          0x00000800
+#define APC_CD          0x00000400
+#define APC_CMI         0x00000200
+#define APC_CMIE        0x00000100
+#define APC_CPAUSE      0x00000040
+#define APC_CDMA_GO     0x00000004
+#define APC_CENABLES    (APC_IE | APC_CIE | APC_CMIE | APC_CDMA_GO)
+
+#define CS_MODE         12
+#define CS_MODE2        0x40
+#define CS_CFMT         28
+#define CS_CEN          0x02
+#define CS_IRQ_CI       0x20
+#define CS_FMT_ULAW     0x20            /* u-law, mono */
+#define CS_FMT_ALAW     0x60            /* A-law, mono */
+#define CS_FMT_S16BE_ST 0xd0            /* 16-bit big endian, stereo */
+#define CS_PFMT_U8_8K   0x00            /* 8-bit unsigned, mono, 8000 Hz */
+
+#define CAP_FILL        0x5a
+#define CAP_GUARD       16              /* after each buffer, not written */
+#define SILENCE_ULAW    0xff
+#define SILENCE_ALAW    0xd5
+#define SILENCE_U8      0x80
+
+static QTestState *cap_init(uint8_t pfmt, uint8_t cfmt, bool mode2,
+                            uint32_t iopte_flags)
+{
+    QTestState *qts;
+    uint8_t fill[BUF2_OFFSET + BUF_LEN + CAP_GUARD];
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | iopte_flags);
+    qtest_writel(qts, IOPTE_TABLE + 4,
+                 ((BUF_RAM + BUF2_OFFSET) >> 4) | iopte_flags);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(fill, CAP_FILL, sizeof(fill));
+    qtest_memwrite(qts, BUF_RAM, fill, sizeof(fill));
+    if (mode2) {
+        codec_write(qts, CS_MODE, CS_MODE2);
+    }
+    codec_write(qts, CS_PFMT, pfmt);
+    codec_write(qts, CS_CFMT, cfmt);
+    return qts;
+}
+
+/* Bytes equal to val in len bytes at addr */
+static gsize cap_count(QTestState *qts, uint64_t addr, gsize len,
+                       uint8_t val)
+{
+    g_autofree uint8_t *buf = g_malloc(len);
+    gsize i, n = 0;
+
+    qtest_memread(qts, addr, buf, len);
+    for (i = 0; i < len; i++) {
+        n += buf[i] == val;
+    }
+    return n;
+}
+
+/*
+ * Capture as NetBSD and Linux start it: the first buffer moves into the
+ * empty current registers at once (CD set again), the second waits in
+ * the next ones. Nothing is recorded before CEN. Then the first buffer's
+ * CI comes with its first samples, the second's when the first is full,
+ * 100 ms later at 8000 Hz u-law, with CD set, and CMI when the second is
+ * full and nothing is loaded. Every byte of both buffers is u-law
+ * silence and nothing past them is written. A buffer loaded after that
+ * gets its CI with its first samples; capture DMA off drops it.
+ */
+static void test_capture(void)
+{
+    QTestState *qts;
+    uint32_t csr;
+    int64_t t;
+    gsize n;
+
+    qts = cap_init(CS_PFMT_ULAW_8K, CS_FMT_ULAW, true, 0x6);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CM | APC_CD | APC_IP), ==, APC_CM | APC_CD);
+
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    g_assert_cmphex(qtest_readl(qts, APC_CVA), ==, BUF_DVMA);
+    g_assert_cmpuint(qtest_readl(qts, APC_CC), ==, BUF_LEN);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CM | APC_CD), ==, APC_CM | APC_CD);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CMI | APC_CENABLES);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CM | APC_CD | APC_CI), ==, APC_CD);
+    qtest_writel(qts, APC_CNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    g_assert_false(qtest_readl(qts, APC_CSR) & APC_CD);
+
+    /* GO, but no CEN: nothing recorded, no CI */
+    qtest_clock_step(qts, 50 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_CI | APC_IP));
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL), ==,
+                     BUF_LEN);
+    g_assert_false(level_pending(qts, CS_LEVEL));
+
+    /* CEN: the first samples and the first buffer's CI */
+    codec_write(qts, CS_ICONF, CS_CEN);
+    t = wait_csr(qts, APC_CI, 100);
+    g_assert_cmpint(t, <=, 20);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    g_assert_true(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_ALL, ==, CS_IRQ_CI);
+    g_assert_false(qtest_readl(qts, APC_CSR) & APC_CD);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, SILENCE_ULAW), >, 0);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CENABLES);
+    qtest_writeb(qts, CS_STATUS, 0);
+    g_assert_false(level_pending(qts, CS_LEVEL));
+
+    /* the first is full: the second moves in, CI with CD */
+    t = wait_csr(qts, APC_CI, 300);
+    g_assert_cmpint(t, >=, 70);
+    g_assert_cmpint(t, <=, 110);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CD | APC_CM | APC_CMI), ==, APC_CD);
+    g_assert_cmphex(qtest_readl(qts, APC_CVA) & 0xfffff000, ==,
+                    BUF_DVMA + BUF2_OFFSET);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, SILENCE_ULAW), ==,
+                     BUF_LEN);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM + BUF_LEN, CAP_GUARD, CAP_FILL),
+                     ==, CAP_GUARD);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CENABLES);
+
+    /* the second is full with nothing loaded: CMI, the pipe is empty */
+    t = wait_csr(qts, APC_CMI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 110);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CI | APC_CM | APC_CD), ==, APC_CM | APC_CD);
+    g_assert_cmpuint(qtest_readl(qts, APC_CC), ==, 0);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    g_assert_cmpuint(cap_count(qts, BUF_RAM + BUF2_OFFSET, BUF_LEN,
+                               SILENCE_ULAW), ==, BUF_LEN);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM + BUF2_OFFSET + BUF_LEN,
+                               CAP_GUARD, CAP_FILL), ==, CAP_GUARD);
+    qtest_writel(qts, APC_CSR, APC_CMI | APC_CENABLES);
+    g_assert_false(level_pending(qts, CS_LEVEL));
+
+    /* loaded again after that: CI with its first samples */
+    qtest_memset(qts, BUF_RAM, CAP_FILL, BUF_LEN);
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    g_assert_cmpint(wait_csr(qts, APC_CI, 100), <=, 20);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL), <, BUF_LEN);
+
+    /* capture DMA off: the buffer is dropped and nothing more written */
+    qtest_writel(qts, APC_CSR, APC_CI | APC_IE | APC_CIE | APC_CMIE);
+    g_assert_cmpuint(qtest_readl(qts, APC_CC), ==, 0);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_CM | APC_CD), ==, APC_CM | APC_CD);
+    n = cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL);
+    qtest_clock_step(qts, 50 * 1000 * 1000);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL), ==, n);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_CI | APC_CMI));
+    qtest_quit(qts);
+}
+
+/*
+ * NetBSD's halt_input pauses the capture DMA, waits for CM and turns CEN
+ * off, and never turns the DMA off; its next trigger loads a new buffer
+ * and unpauses. The paused APC reads as empty (CM), and CEN off then
+ * drops the old buffers: the new one alone is written.
+ */
+static void test_capture_halt(void)
+{
+    QTestState *qts;
+    gsize n;
+
+    qts = cap_init(CS_PFMT_ULAW_8K, CS_FMT_ULAW, true, 0x6);
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CMI | APC_CENABLES);
+    codec_write(qts, CS_ICONF, CS_CEN);
+    wait_csr(qts, APC_CI, 100);
+    qtest_clock_step(qts, 30 * 1000 * 1000);
+
+    /* halt: pause, CM, CEN off */
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CENABLES | APC_CPAUSE);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_CM);
+    codec_write(qts, CS_ICONF, 0);
+    g_assert_cmpuint(qtest_readl(qts, APC_CC), ==, 0);
+    n = cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL);
+    g_assert_cmpuint(n, <, BUF_LEN);
+
+    /* trigger: a new buffer, unpause, CEN: only the new one is written */
+    qtest_writel(qts, APC_CNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_CENABLES);
+    codec_write(qts, CS_ICONF, CS_CEN);
+    g_assert_cmpint(wait_csr(qts, APC_CI, 100), <=, 20);
+    qtest_clock_step(qts, 30 * 1000 * 1000);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL), ==, n);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM + BUF2_OFFSET, BUF_LEN,
+                               SILENCE_ULAW), >, 0);
+    qtest_quit(qts);
+}
+
+/* Record until the first buffer is full: when, and the byte it holds */
+static int64_t cap_fill_time(QTestState *qts, uint8_t silence)
+{
+    int64_t t;
+
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CMI | APC_CENABLES);
+    qtest_writel(qts, APC_CNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    codec_write(qts, CS_ICONF, CS_CEN);
+    wait_csr(qts, APC_CI, 100);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CENABLES);
+    t = wait_csr(qts, APC_CI, 300);
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, silence), ==, BUF_LEN);
+    return t;
+}
+
+/*
+ * The capture format is I28's in mode 2 and I8's in mode 1, at I8's rate
+ * either way: A-law and 16-bit big-endian stereo silence in mode 2, and
+ * 8-bit unsigned silence in mode 1 with A-law in I28. 800 bytes of
+ * 16-bit stereo at 8000 Hz fill in 25 ms instead of 100.
+ */
+static void test_capture_formats(void)
+{
+    QTestState *qts;
+    int64_t t;
+
+    qts = cap_init(CS_PFMT_ULAW_8K, CS_FMT_ALAW, true, 0x6);
+    t = cap_fill_time(qts, SILENCE_ALAW);
+    g_assert_cmpint(t, >=, 70);
+    g_assert_cmpint(t, <=, 110);
+    qtest_quit(qts);
+
+    qts = cap_init(CS_PFMT_ULAW_8K, CS_FMT_S16BE_ST, true, 0x6);
+    t = cap_fill_time(qts, 0);
+    g_assert_cmpint(t, >=, 10);
+    g_assert_cmpint(t, <=, 40);
+    qtest_quit(qts);
+
+    qts = cap_init(CS_PFMT_U8_8K, CS_FMT_ALAW, false, 0x6);
+    t = cap_fill_time(qts, SILENCE_U8);
+    g_assert_cmpint(t, >=, 70);
+    g_assert_cmpint(t, <=, 110);
+    qtest_quit(qts);
+}
+
+/*
+ * A buffer the APC cannot write (here mapped read-only) stops the capture
+ * DMA with EI: the buffers are dropped, and no CMI follows.
+ */
+static void test_capture_error(void)
+{
+    QTestState *qts;
+    uint32_t csr;
+
+    qts = cap_init(CS_PFMT_ULAW_8K, CS_FMT_ULAW, true, 0x2);
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_CI | APC_CMI | APC_CENABLES | APC_EIE);
+    codec_write(qts, CS_ICONF, CS_CEN);
+    g_assert_cmpint(wait_csr(qts, APC_EI, 100), <=, 20);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_EI | APC_CM | APC_CD | APC_CMI), ==,
+                    APC_EI | APC_CM | APC_CD);
+    g_assert_cmpuint(qtest_readl(qts, APC_CC), ==, 0);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+    g_assert_cmpuint(cap_count(qts, BUF_RAM, BUF_LEN, CAP_FILL), ==, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_EI | APC_CI | APC_CENABLES | APC_EIE);
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_EI | APC_CMI));
+    qtest_writel(qts, IOMMU_AFSR, 0);
+    qtest_quit(qts);
+}
+
+/*
+ * A migration while capturing, with the second buffer still in the next
+ * registers: on the other side capture goes on into the first, the
+ * second moves in with its CI, and CMI comes when it is full.
+ */
+static void test_capture_migrate(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *src, *dst;
+    int64_t t;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.mig", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    src = cap_init(CS_PFMT_ULAW_8K, CS_FMT_ULAW, true, 0x6);
+    qtest_writel(src, APC_CNVA, BUF_DVMA);
+    qtest_writel(src, APC_CNC, BUF_LEN);
+    qtest_writel(src, APC_CSR, APC_CI | APC_CMI | APC_CENABLES);
+    qtest_writel(src, APC_CNVA, BUF_DVMA + BUF2_OFFSET);
+    qtest_writel(src, APC_CNC, BUF_LEN);
+    codec_write(src, CS_ICONF, CS_CEN);
+    wait_csr(src, APC_CI, 100);
+    qtest_writel(src, APC_CSR, APC_CI | APC_CENABLES);
+    qtest_clock_step(src, 20 * 1000 * 1000);
+    migrate_to_file(src, uri);
+    qtest_quit(src);
+
+    dst = qtest_initf("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0 "
+                      "-incoming %s", uri);
+    wait_running(dst);
+    g_assert_false(qtest_readl(dst, APC_CSR) & APC_CD);
+    t = wait_csr(dst, APC_CI, 300);
+    g_assert_cmpint(t, <=, 100);
+    g_assert_cmpuint(cap_count(dst, BUF_RAM, BUF_LEN, SILENCE_ULAW), ==,
+                     BUF_LEN);
+    qtest_writel(dst, APC_CSR, APC_CI | APC_CENABLES);
+    t = wait_csr(dst, APC_CMI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 110);
+    g_assert_cmpuint(cap_count(dst, BUF_RAM + BUF2_OFFSET, BUF_LEN,
+                               SILENCE_ULAW), ==, BUF_LEN);
+    qtest_quit(dst);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1206,6 +1549,11 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/dma-error", test_dma_error);
     qtest_add_func("sun4m-cs4231/two-loads", test_two_loads);
     qtest_add_func("sun4m-cs4231/moved-unload", test_moved_unload);
+    qtest_add_func("sun4m-cs4231/capture", test_capture);
+    qtest_add_func("sun4m-cs4231/capture-halt", test_capture_halt);
+    qtest_add_func("sun4m-cs4231/capture-formats", test_capture_formats);
+    qtest_add_func("sun4m-cs4231/capture-error", test_capture_error);
+    qtest_add_func("sun4m-cs4231/capture-migrate", test_capture_migrate);
 
     return g_test_run();
 }
