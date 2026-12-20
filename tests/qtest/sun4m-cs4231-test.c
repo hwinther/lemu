@@ -15,7 +15,9 @@
  * the length of the two buffers.
  *
  * The capture cases at the end record the audiodev's input (silence from
- * -audiodev none) through the APC's capture registers.
+ * -audiodev none) through the APC's capture registers; capture-gain sets
+ * the input gain and source in I0 and I1 and checks that the codec takes
+ * them (its trace) and that silence stays silence.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1273,14 +1275,14 @@ static void test_moved_unload(void)
 #define SILENCE_ALAW    0xd5
 #define SILENCE_U8      0x80
 
-static QTestState *cap_init(uint8_t pfmt, uint8_t cfmt, bool mode2,
-                            uint32_t iopte_flags)
+static QTestState *cap_init_args(uint8_t pfmt, uint8_t cfmt, bool mode2,
+                                 uint32_t iopte_flags, const char *args)
 {
     QTestState *qts;
     uint8_t fill[BUF2_OFFSET + BUF_LEN + CAP_GUARD];
 
-    qts = qtest_init("-machine SS-5,audiodev=snd0 "
-                     "-audiodev none,id=snd0");
+    qts = qtest_initf("-machine SS-5,audiodev=snd0 "
+                      "-audiodev none,id=snd0 %s", args);
     qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | iopte_flags);
     qtest_writel(qts, IOPTE_TABLE + 4,
                  ((BUF_RAM + BUF2_OFFSET) >> 4) | iopte_flags);
@@ -1294,6 +1296,12 @@ static QTestState *cap_init(uint8_t pfmt, uint8_t cfmt, bool mode2,
     codec_write(qts, CS_PFMT, pfmt);
     codec_write(qts, CS_CFMT, cfmt);
     return qts;
+}
+
+static QTestState *cap_init(uint8_t pfmt, uint8_t cfmt, bool mode2,
+                            uint32_t iopte_flags)
+{
+    return cap_init_args(pfmt, cfmt, mode2, iopte_flags, "");
 }
 
 /* Bytes equal to val in len bytes at addr */
@@ -1498,6 +1506,52 @@ static void test_capture_formats(void)
     g_assert_cmpint(t, >=, 70);
     g_assert_cmpint(t, <=, 110);
     qtest_quit(qts);
+}
+
+/*
+ * The input gain: I0 (left) the microphone with its 20 dB (MGE) and a
+ * gain of 15, I1 (right) the line input with a gain of 5 and MGE, which
+ * does nothing for the line input. The codec must take them (its trace),
+ * and the gain must leave silence silent, in u-law and in 16-bit stereo.
+ */
+#define CS_LADC         0
+#define CS_RADC         1
+#define CS_ADC_MIC      0x80
+#define CS_ADC_MGE      0x20
+
+static void test_capture_gain(void)
+{
+    g_autofree char *log = NULL;
+    g_autofree char *args = NULL;
+    g_autofree char *trace = NULL;
+    QTestState *qts;
+    int64_t t;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-gain-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    args = g_strdup_printf("-trace cs4231_capture_input -D %s", log);
+
+    qts = cap_init_args(CS_PFMT_ULAW_8K, CS_FMT_ULAW, true, 0x6, args);
+    codec_write(qts, CS_LADC, CS_ADC_MIC | CS_ADC_MGE | 15);
+    codec_write(qts, CS_RADC, CS_ADC_MGE | 5);
+    t = cap_fill_time(qts, SILENCE_ULAW);
+    g_assert_cmpint(t, >=, 70);
+    g_assert_cmpint(t, <=, 110);
+    qtest_quit(qts);
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    g_assert_nonnull(strstr(trace, "input left mic gain 15 boost 20 dB, "
+                                   "right line gain 5 boost 0 dB"));
+
+    qts = cap_init_args(CS_PFMT_ULAW_8K, CS_FMT_S16BE_ST, true, 0x6, "");
+    codec_write(qts, CS_LADC, CS_ADC_MIC | CS_ADC_MGE | 15);
+    codec_write(qts, CS_RADC, CS_ADC_MIC | CS_ADC_MGE | 15);
+    t = cap_fill_time(qts, 0);
+    g_assert_cmpint(t, >=, 10);
+    g_assert_cmpint(t, <=, 40);
+    qtest_quit(qts);
+    unlink(log);
 }
 
 /*
@@ -1713,6 +1767,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/capture", test_capture);
     qtest_add_func("sun4m-cs4231/capture-halt", test_capture_halt);
     qtest_add_func("sun4m-cs4231/capture-formats", test_capture_formats);
+    qtest_add_func("sun4m-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4m-cs4231/capture-error", test_capture_error);
     qtest_add_func("sun4m-cs4231/capture-migrate", test_capture_migrate);
 
