@@ -13,7 +13,12 @@
  *  - long pipes with transmit and receive descriptor rings for the audio
  *    data.
  *
- * Not implemented: ISDN (NT/TE), HDLC, the speakerbox, the test commands and
+ * The codec is on the board (SS-20, LX) or, with the "speakerbox" property,
+ * in the SpeakerBox (SS-10, which has no codec of its own): the PIO pins
+ * tell the drivers which, and the SpeakerBox's codec sits 8 bits later in
+ * the CHI frame.
+ *
+ * Not implemented: ISDN (NT/TE), HDLC, the test commands and
  * non-contiguous time slots. The CS4215 is modelled as far as the format,
  * sample rate and output attenuation go. The codec has no input source, so
  * recording returns silence.
@@ -32,6 +37,7 @@
 #include "qemu/timer.h"
 #include "qemu/bswap.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/core/sysbus.h"
 #include "hw/sparc/sun4m_iommu.h"
 #include "migration/vmstate.h"
@@ -162,6 +168,7 @@ struct DBRIState {
 
     AudioBackend *audio_be;
     void *iommu;
+    bool speakerbox;      /* the codec is in the SpeakerBox */
 
     uint32_t reg0;
     uint32_t reg1;
@@ -439,6 +446,13 @@ static void dbri_report_fixed(DBRIState *s, int p, uint32_t val, int len)
     dbri_post_chan(s, p, D_INTR_FXDT, reverse_bits(val, len));
 }
 
+/* Where the codec's slots start in the CHI frame, in bits */
+static unsigned dbri_codec_offset(DBRIState *s)
+{
+    /* the drivers add 8 to every cycle for the SpeakerBox ("mm.offset") */
+    return s->speakerbox ? 8 : 0;
+}
+
 /* Bits in one CHI frame, from the CHI command */
 static unsigned dbri_chi_frame_bits(DBRIState *s)
 {
@@ -458,7 +472,8 @@ static unsigned dbri_chi_frame_bits(DBRIState *s)
 /* First codec slot (byte) a time slot covers, or -1 */
 static int dbri_slot_of(DBRIState *s, DBRIPipe *p)
 {
-    unsigned pos = p->cycle % dbri_chi_frame_bits(s);
+    unsigned bits = dbri_chi_frame_bits(s);
+    unsigned pos = (p->cycle + bits - dbri_codec_offset(s) % bits) % bits;
 
     return pos < 64 ? pos / 8 : -1;
 }
@@ -1028,8 +1043,11 @@ static void dbri_reset_state(DBRIState *s)
 /* The pins not driven by the guest read back what the board connects */
 static uint32_t dbri_reg2_read(DBRIState *s)
 {
-    /* PIO2: on-board codec present; PIO1: not in reset; others low */
-    static const uint32_t sensed = D_PIO2 | D_PIO1;
+    /*
+     * PIO2: on-board codec present, or PIO0: SpeakerBox codec present;
+     * PIO1: not in reset; others low
+     */
+    uint32_t sensed = (s->speakerbox ? D_PIO0 : D_PIO2) | D_PIO1;
     uint32_t en = (s->reg2 >> 4) & 0xf;
     uint32_t pins = (s->reg2 & en) | (sensed & ~en);
 
@@ -1251,6 +1269,7 @@ static void dbri_unrealize(DeviceState *dev)
 
 static const Property dbri_properties[] = {
     DEFINE_AUDIO_PROPERTIES(DBRIState, audio_be),
+    DEFINE_PROP_BOOL("speakerbox", DBRIState, speakerbox, false),
 };
 
 static void dbri_class_init(ObjectClass *klass, const void *data)
