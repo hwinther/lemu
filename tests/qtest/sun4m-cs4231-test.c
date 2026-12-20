@@ -63,6 +63,8 @@
 #define CS_IRQ_PI       0x10
 #define CS_IRQ_ALL      0x70            /* PI, CI and TI */
 #define CS_INT          0x01            /* in CS_STATUS */
+#define CS_ESI          11
+#define CS_ESI_PUR      0x40            /* playback underrun (in CS_ESI) */
 
 /* The buffers in RAM and their DVMA addresses through the IOMMU */
 #define IOPTE_TABLE     0x200000ULL
@@ -254,6 +256,53 @@ static void test_playback(void)
     qtest_quit(qts);
     check_wav(wav);
     unlink(wav);
+}
+
+/*
+ * PUR in I11: set while the codec has nothing to play, clear while it
+ * plays. Solaris's audiocs waits for it after it stops the playback DMA
+ * (100000 reads of I11 at most); without it audioplay came back late.
+ */
+static void test_underrun(void)
+{
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    /* Nothing given to the codec yet, with or without PEN */
+    g_assert_true(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* Playing the 100 ms buffer: no underrun */
+    wait_csr(qts, APC_PI, 100);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    g_assert_false(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+    qtest_clock_step(qts, 50 * 1000 * 1000);
+    g_assert_false(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+
+    /* Played: the pipe is empty, and so is the codec */
+    wait_csr(qts, APC_PMI, 200);
+    g_assert_true(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+
+    /* audiocs's stop: pause, then PUR at once, without the clock moving */
+    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES | APC_PPAUSE);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_PM);
+    qtest_writel(qts, APC_CSR, APC_IE | APC_PIE | APC_PMIE);
+    g_assert_true(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+    /* I11 stays read only */
+    codec_write(qts, CS_ESI, 0x00);
+    g_assert_true(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+    qtest_quit(qts);
 }
 
 /* DMA off drops the buffers, and the reset bit clears the APC */
@@ -835,7 +884,6 @@ static void test_migrate_fifo(void)
 #define CS_AUX2_R       3
 #define CS_AUX1_L       4
 #define CS_AUX1_R       5
-#define CS_ESI          11
 #define CS_VERSION      25
 
 static void test_registers(void)
@@ -852,9 +900,9 @@ static void test_registers(void)
     g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
     g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x85);
 
-    /* I11 and I25 ignore writes */
+    /* I11 and I25 ignore writes; idle, I11 has only PUR */
     codec_write(qts, CS_ESI, 0xff);
-    g_assert_cmphex(codec_read(qts, CS_ESI), ==, 0);
+    g_assert_cmphex(codec_read(qts, CS_ESI), ==, CS_ESI_PUR);
     codec_write(qts, CS_VERSION, ver ^ 0xff);
     g_assert_cmphex(codec_read(qts, CS_VERSION), ==, ver);
 
@@ -1535,6 +1583,7 @@ int main(int argc, char **argv)
 
     qtest_add_func("sun4m-cs4231/playback", test_playback);
     qtest_add_func("sun4m-cs4231/stop-reset", test_stop_reset);
+    qtest_add_func("sun4m-cs4231/underrun", test_underrun);
     qtest_add_func("sun4m-cs4231/short-buffer", test_short_buffer);
     qtest_add_func("sun4m-cs4231/short-tail", test_short_tail);
     qtest_add_func("sun4m-cs4231/load-on-pd", test_load_on_pd);
