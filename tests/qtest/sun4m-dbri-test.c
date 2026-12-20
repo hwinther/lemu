@@ -29,11 +29,18 @@
  * input gains of 12 (left) and 5 (right) in slots 7 and 8, and checks that
  * the codec takes them (its trace) and that silence stays silence.
  *
+ * The record input test sends slot 7 with its input select bit (IS) set
+ * (the microphone) or clear (the line input): the codec must report the
+ * input it records from, the microphone with its 20 dB boost (MLB is not
+ * set in the control slots here), and, with the audiodev unplugged from
+ * that input ("mic-in" or "line-in" off), that nothing is plugged in.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
 #include "libqtest.h"
+#include "qemu/host-utils.h"
 
 typedef struct {
     const char *machine;
@@ -378,6 +385,92 @@ static void test_record_gain(const void *opaque)
     g_assert_nonnull(strstr(trace, "input gain: left 12 right 5"));
 }
 
+/*
+ * Record with data slots 5-8 sent through pipe 20 (`slots` as the codec
+ * reads them, MSB first), traced with -trace `event` into the returned
+ * text. What is recorded must be silence.
+ */
+static char *record_slots(const DbriCase *c, uint32_t slots,
+                          const char *extra, const char *event)
+{
+    g_autofree char *log = NULL;
+    char *trace = NULL;
+    QTestState *qts;
+    const uint32_t queue[] = {
+        CMD_IIQ, INTQ_DVMA,
+        CMD_SDP | SDP_FIXED | SDP_TO_SER | 17,
+        CMD_DTS | DTS_VO | DTS_INS | 17, 0,
+        (32 << 24) | (c->codec_offset << 14),
+        CMD_SSP | 17, 0x00008000,
+        CMD_SDP | SDP_FIXED | SDP_TO_SER | 20,
+        CMD_DTS | DTS_VO | DTS_INS | 20, 0,
+        (32 << 24) | ((c->codec_offset + 32) << 14),
+        CMD_SSP | 20, revbit32(slots),
+        CMD_SDP | SDP_PTR | 4, RD_DVMA,
+        CMD_WAIT,
+    };
+    const uint32_t rd[] = {
+        0, RD_DVMA + 0x100, 0, RD_BREADY | REC_BYTES,
+    };
+    uint8_t buf[REC_BYTES];
+    int fd, i;
+
+    fd = g_file_open_tmp("sun4m-dbri-input-trace-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-M %s -m 64 -nodefaults -audiodev none,id=snd0 "
+                      "-machine audiodev=snd0 %s -trace %s -D %s",
+                      c->machine, extra, event, log);
+    qtest_writel(qts, IOMMU_BASE(c), IOPT_PA >> 4);
+    qtest_writel(qts, IOMMU_CTRL(c), IOMMU_CTRL_64M_ENAB);
+    map_page(qts, QUEUE_DVMA, QUEUE_PA);
+    map_page(qts, INTQ_DVMA, INTQ_PA);
+    map_page(qts, RD_DVMA, RD_PA);
+    put_words(qts, QUEUE_PA, queue, ARRAY_SIZE(queue));
+    put_words(qts, RD_PA, rd, ARRAY_SIZE(rd));
+
+    qtest_writel(qts, REG(c, 0), R0_CHI_ACTIVE);
+    qtest_writel(qts, REG(c, 8), QUEUE_DVMA);
+    qtest_writel(qts, REG(c, 2), R2_DATA_MODE);
+
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, RD_PA), ==,
+                    RD_FULL | RD_COMPLETE | (REC_BYTES << 16));
+    qtest_memread(qts, RD_PA + 0x100, buf, sizeof(buf));
+    for (i = 0; i < REC_BYTES; i++) {
+        g_assert_cmphex(buf[i], ==, 0xff);
+    }
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    unlink(log);
+    return trace;
+}
+
+/* Slot 7: IS (bit 4) chooses the microphone, else the line input */
+static void test_record_input(const void *opaque)
+{
+    const DbriCase *c = opaque;
+    char *t;
+
+    t = record_slots(c, 0x00001c05, "", "sun_dbri_rec_input");
+    g_assert_nonnull(strstr(t, "CS4215 input: microphone, boost 20 dB\n"));
+    g_free(t);
+    t = record_slots(c, 0x00000c05, "", "sun_dbri_rec_input");
+    g_assert_nonnull(strstr(t, "CS4215 input: line, boost 0 dB\n"));
+    g_free(t);
+    t = record_slots(c, 0x00001c05, "-global sun-DBRI.mic-in=off",
+                     "sun_dbri_rec_input");
+    g_assert_nonnull(strstr(t, "CS4215 input: microphone, boost 20 dB, "
+                               "nothing plugged in"));
+    g_free(t);
+    t = record_slots(c, 0x00000c05, "-global sun-DBRI.line-in=off",
+                     "sun_dbri_rec_input");
+    g_assert_nonnull(strstr(t, "CS4215 input: line, boost 0 dB, "
+                               "nothing plugged in"));
+    g_free(t);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -394,6 +487,10 @@ int main(int argc, char **argv)
                         test_record_gain);
     qtest_add_data_func("/sun4m/dbri/record-gain/ss20", &ss20,
                         test_record_gain);
+    qtest_add_data_func("/sun4m/dbri/record-input/ss10", &ss10,
+                        test_record_input);
+    qtest_add_data_func("/sun4m/dbri/record-input/ss20", &ss20,
+                        test_record_input);
 
     qtest_add_data_func("/sun4m/dbri/registers/ss20", &ss20, test_registers);
     qtest_add_data_func("/sun4m/dbri/registers/lx", &lx, test_registers);
