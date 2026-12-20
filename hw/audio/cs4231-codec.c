@@ -54,6 +54,15 @@
  * modelled.
  * A write to I24 clears the flags written as 0, and INT when none is
  * left; a write to the status register clears them all.
+ *
+ * PUR in I11 (playback underrun) reads set while the codec has nothing
+ * left to play: all it was given has been played (play_end), or it was
+ * never given anything. The real chip sets it when its FIFO runs dry and
+ * the DMA engine has stopped feeding it. Solaris's audiocs waits for it
+ * after every stop of the playback DMA (apc_p_stop, eb2_p_stop: up to
+ * 100000 reads of I11); without it each stop timed out, 0.1-0.3 s
+ * apiece, and audioplay came back a second or more after its sound. The
+ * bit is not kept once set: it follows the codec's state.
  */
 
 #include "qemu/osdep.h"
@@ -70,6 +79,8 @@
 #define CS_CDC_VER  0x8a
 #define CS_DAC_MUTE 0x80
 #define CS_MODE2    0x40
+#define CS_ESI      11      /* error status and initialization */
+#define CS_ESI_PUR  0x40    /* playback underrun (in CS_ESI) */
 
 /* units a second: one sample of each channel, two for ADPCM */
 static uint64_t cs_play_rate(CS4231Codec *c)
@@ -636,6 +647,10 @@ uint32_t cs4231_codec_read(CS4231Codec *c, int reg)
 
     if (reg == CS4231_IDR) {
         ret = c->dregs[CS_RAP(c)];
+        if (CS_RAP(c) == CS_ESI &&
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= c->play_end) {
+            ret |= CS_ESI_PUR;
+        }
         trace_cs4231_mem_readl_dreg(CS_RAP(c), ret);
     } else {
         ret = c->regs[reg];
@@ -655,7 +670,7 @@ void cs4231_codec_write(CS4231Codec *c, int reg, uint32_t val)
         trace_cs4231_mem_writel_dreg(rap, c->dregs[rap], val);
         old = c->dregs[rap];
         switch (rap) {
-        case 11:
+        case CS_ESI:
         case 25: /* read only */
             return;
         case CS4231_MODE:
