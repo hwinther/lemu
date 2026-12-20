@@ -25,6 +25,10 @@
  * fills it at the codec's rate from the machine's audiodev (none: silence,
  * u-law 0xff), then marks it full and reports it (BRDY).
  *
+ * The record gain test also sends data slots 5-8 through pipe 20, with
+ * input gains of 12 (left) and 5 (right) in slots 7 and 8, and checks that
+ * the codec takes them (its trace) and that silence stays silence.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -312,6 +316,68 @@ static void test_record(const void *opaque)
     qtest_quit(qts);
 }
 
+/*
+ * As test_record, with data slots 5-8 (bytes 00 00 0c 05) through pipe 20,
+ * 32 bits after the control slots: the word is bit reversed, as for pipe 17.
+ */
+static void test_record_gain(const void *opaque)
+{
+    const DbriCase *c = opaque;
+    g_autofree char *log = NULL;
+    g_autofree char *trace = NULL;
+    QTestState *qts;
+    const uint32_t queue[] = {
+        CMD_IIQ, INTQ_DVMA,
+        CMD_SDP | SDP_FIXED | SDP_TO_SER | 17,
+        CMD_DTS | DTS_VO | DTS_INS | 17, 0,
+        (32 << 24) | (c->codec_offset << 14),
+        CMD_SSP | 17, 0x00008000,
+        CMD_SDP | SDP_FIXED | SDP_TO_SER | 20,
+        CMD_DTS | DTS_VO | DTS_INS | 20, 0,
+        (32 << 24) | ((c->codec_offset + 32) << 14),
+        CMD_SSP | 20, 0xa0300000,
+        CMD_SDP | SDP_PTR | 4, RD_DVMA,
+        CMD_WAIT,
+    };
+    const uint32_t rd[] = {
+        0, RD_DVMA + 0x100, 0, RD_BREADY | REC_BYTES,
+    };
+    uint8_t buf[REC_BYTES];
+    int fd, i;
+
+    fd = g_file_open_tmp("sun4m-dbri-gain-trace-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-M %s -m 64 -nodefaults -audiodev none,id=snd0 "
+                      "-machine audiodev=snd0 -trace sun_dbri_rec_gain -D %s",
+                      c->machine, log);
+    qtest_writel(qts, IOMMU_BASE(c), IOPT_PA >> 4);
+    qtest_writel(qts, IOMMU_CTRL(c), IOMMU_CTRL_64M_ENAB);
+    map_page(qts, QUEUE_DVMA, QUEUE_PA);
+    map_page(qts, INTQ_DVMA, INTQ_PA);
+    map_page(qts, RD_DVMA, RD_PA);
+    put_words(qts, QUEUE_PA, queue, ARRAY_SIZE(queue));
+    put_words(qts, RD_PA, rd, ARRAY_SIZE(rd));
+
+    qtest_writel(qts, REG(c, 0), R0_CHI_ACTIVE);
+    qtest_writel(qts, REG(c, 8), QUEUE_DVMA);
+    qtest_writel(qts, REG(c, 2), R2_DATA_MODE);
+
+    /* 100 ms: full, and the gain doesn't turn silence into noise */
+    qtest_clock_step(qts, 100 * 1000 * 1000);
+    g_assert_cmphex(qtest_readl(qts, RD_PA), ==,
+                    RD_FULL | RD_COMPLETE | (REC_BYTES << 16));
+    qtest_memread(qts, RD_PA + 0x100, buf, sizeof(buf));
+    for (i = 0; i < REC_BYTES; i++) {
+        g_assert_cmphex(buf[i], ==, 0xff);
+    }
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    unlink(log);
+    g_assert_nonnull(strstr(trace, "input gain: left 12 right 5"));
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -324,6 +390,10 @@ int main(int argc, char **argv)
     qtest_add_data_func("/sun4m/dbri/codec/lx", &lx, test_codec);
     qtest_add_data_func("/sun4m/dbri/record/ss10", &ss10, test_record);
     qtest_add_data_func("/sun4m/dbri/record/ss20", &ss20, test_record);
+    qtest_add_data_func("/sun4m/dbri/record-gain/ss10", &ss10,
+                        test_record_gain);
+    qtest_add_data_func("/sun4m/dbri/record-gain/ss20", &ss20,
+                        test_record_gain);
 
     qtest_add_data_func("/sun4m/dbri/registers/ss20", &ss20, test_registers);
     qtest_add_data_func("/sun4m/dbri/registers/lx", &lx, test_registers);
