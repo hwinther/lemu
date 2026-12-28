@@ -329,13 +329,14 @@ uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now)
     return due > c->play_units ? due - c->play_units : 0;
 }
 
-int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t now, uint32_t len)
+int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t start,
+                                 uint32_t len)
 {
     uint32_t unit_in, unit_out;
 
     cs4231_codec_play_units(c, &unit_in, &unit_out);
-    c->play_start = MAX(now, c->play_end);
-    c->play_end = c->play_start;
+    c->play_start = start;
+    c->play_end = start;
     c->play_units = 0;
     c->play_resumed = true;
     c->play_follows = false;

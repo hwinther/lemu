@@ -57,6 +57,13 @@
  * TC with a zero count as all of the buffer gone to the codec, and waits
  * 1 ms for the engine's FIFO to drain before it resets the engine.
  *
+ * The model's TC comes from a timer, which the host may run late. A
+ * buffer loaded in answer to a TC that came late plays from its load
+ * less that lateness, up to CS4231_LATE_NS (not before the codec ran
+ * dry): when the driver would have loaded it had the TC come on time.
+ * Otherwise a driver that loads one buffer per TC lost the host's timer
+ * latency on every buffer.
+ *
  * Capture writes what the codec recorded into the current buffer; its TC
  * comes when it is full, and it moves on to the next one at once.
  */
@@ -120,6 +127,7 @@ typedef struct EbdmaEngine {
     uint32_t done_end;      /* playback: that buffer's end address */
     uint32_t done_len;      /* playback: and its length */
     int64_t take_at;        /* playback: a resumed buffer is taken by then */
+    int64_t tc_late;        /* playback: the last TC was raised this late */
 } EbdmaEngine;
 
 OBJECT_DECLARE_SIMPLE_TYPE(CSEbusState, CS4231_EBUS)
@@ -223,6 +231,7 @@ static bool eb_play_irqs(CSEbusState *s)
     if (e->tc_at >= 0 && !(e->csr & EB_RESET)) {
         if (now >= e->tc_at) {
             e->tc = true;
+            e->tc_late = now - e->tc_at;
             e->tc_at = -1;
             raised = true;
             cs4231_codec_play_irq(&s->codec);
@@ -456,6 +465,7 @@ static void eb_engine_reset(CSEbusState *s, int n)
     e->taken = 0;
     e->tc_at = -1;
     e->take_at = -1;
+    e->tc_late = 0;
     if (n == EB_PLAY) {
         timer_del(s->tc_timer);
         if (had) {
@@ -500,7 +510,7 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
 {
     EbdmaEngine *e = &s->eng[n];
     bool was_running;
-    int64_t now;
+    int64_t now, end, late;
     bool feed;
 
     trace_cs4231_ebus_dma_write(n, addr, val);
@@ -551,7 +561,8 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
     }
     if (n == EB_PLAY) {
         now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        feed = addr == EB_ADDR && now < s->codec.play_end;
+        end = s->codec.play_end;
+        feed = addr == EB_ADDR && now < end;
         eb_play_update(s);
         /*
          * Loaded while the codec still plays the end of the last buffer:
@@ -564,10 +575,18 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
             /*
              * Loaded after the codec ran dry: it plays from now on, and
              * its TC comes when it has played, not a callback period on
-             * (above). It is taken at the next callback or by then.
+             * (above). It is taken at the next callback or by then. The
+             * TC it answers was due when the codec ran dry: if the host
+             * ran its timer late, the driver saw it that much late, and
+             * on the chip would have loaded that much earlier, so the
+             * buffer plays from then (up to CS4231_LATE_NS earlier).
              */
-            e->take_at = cs4231_codec_play_resume(&s->codec, now, e->count);
-            trace_cs4231_ebus_resume(e->addr, e->count);
+            late = MIN(e->tc_late, CS4231_LATE_NS);
+            e->take_at = cs4231_codec_play_resume(&s->codec,
+                                                  MAX(now - late, end),
+                                                  e->count);
+            trace_cs4231_ebus_resume(e->addr, e->count, e->tc_late);
+            e->tc_late = 0;
         }
         eb_play_irqs(s);
     } else {
@@ -683,8 +702,12 @@ static int eb_post_load(void *opaque, int version_id)
         return -EINVAL;
     }
     cs4231_codec_post_load(&s->codec);
-    /* not migrated: a resumed buffer is taken at the next callback */
+    /*
+     * not migrated: a resumed buffer is taken at the next callback, and
+     * one loaded after a late TC plays from its load
+     */
     s->eng[EB_PLAY].take_at = -1;
+    s->eng[EB_PLAY].tc_late = 0;
     eb_play_update(s);
     eb_cap_update(s);
     eb_play_irqs(s);

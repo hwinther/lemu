@@ -177,10 +177,12 @@ void cs4231_codec_play_run(CS4231Codec *c, bool run, int64_t now);
 void cs4231_codec_play_stopped(CS4231Codec *c, int64_t now);
 /*
  * The DMA engine has a buffer for the codec that ran dry: it plays from
- * now on, whenever the engine takes it. Returns when len guest bytes
- * of it have been played.
+ * start on (now, or a little before; not before the end of what the codec
+ * played last), whenever the engine takes it. Returns when len guest
+ * bytes of it have been played.
  */
-int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t now, uint32_t len);
+int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t start,
+                                 uint32_t len);
 /* Units the DMA engine may take now: up to 50 ms ahead of the codec */
 uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now);
 /* Guest bytes and FIFO bytes per unit */
