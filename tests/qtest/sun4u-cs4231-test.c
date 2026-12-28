@@ -27,6 +27,16 @@
  *   callback (which kept the stream at one buffer per callback). The
  *   buffers are filled after their address is loaded, as NetBSD does, and
  *   all of them are played, none of what was there before.
+ * - late-timer: the host runs the engine's TC timer late (here: the VM
+ *   stopped with the clock going on). While the mixer keeps up, it loads
+ *   each buffer on the TC of the one before, while the codec still plays
+ *   that one: the codec goes on with the loaded buffer on time, as the
+ *   engine fetched it before the codec got there, and its TC comes a
+ *   buffer after the one before, not a buffer after the late timer. A
+ *   timer 6 ms late is made up for by only 2 ms: the next TC comes 3 ms
+ *   after it, not at once, so the driver can still load a buffer ahead.
+ *   Once the codec runs dry at a TC, the buffer the mixer loads in answer
+ *   to that late TC plays from when the TC was due.
  * - capture: two buffers filled with u-law silence; TC and the capture
  *   interrupt when each is full, the second 100 ms after the first, and
  *   nothing written past them.
@@ -426,6 +436,124 @@ static void test_late_tc(void)
     unlink(wav);
 }
 
+#define STEP_NS         (100 * 1000)    /* 0.1 ms */
+
+/* Step the virtual clock 0.1 ms at a time until the CSR has TC: the clock */
+static int64_t wait_tc_at(QTestState *qts, uint64_t eng, int64_t limit_ms)
+{
+    int64_t now = qtest_clock_step(qts, 1);
+    int64_t end = now + limit_ms * 1000 * 1000;
+
+    while (now < end) {
+        if (eb_read(qts, eng, EB_CSR) & EB_TC) {
+            return now;
+        }
+        now = qtest_clock_step(qts, STEP_NS);
+    }
+    g_assert_not_reached();
+}
+
+#define MS              (1000 * 1000)
+
+/*
+ * The TC due at due comes late ms late: the VM stops 1 ms before it, the
+ * clock goes on with no timer run, and the VM goes on; the timer runs then.
+ * The CSR then has TC.
+ */
+static void late_tc(QTestState *qts, int64_t now, int64_t due, int late)
+{
+    qtest_clock_step(qts, due - MS - now);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'stop' }");
+    qtest_clock_step(qts, MS + late * MS);
+    g_assert_false(eb_read(qts, PDMA, EB_CSR) & EB_TC);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'cont' }");
+    qtest_clock_step(qts, 1);
+    g_assert_true(eb_read(qts, PDMA, EB_CSR) & EB_TC);
+}
+
+/* TC came within 0.1 ms of ms after the first one */
+static void tc_after(int64_t tc, int64_t tc0, int64_t ms)
+{
+    g_assert_cmpint(tc - tc0, >=, ms * MS - STEP_NS);
+    g_assert_cmpint(tc - tc0, <=, ms * MS + STEP_NS);
+}
+
+static void test_late_timer(void)
+{
+    g_autofree char *wav = NULL;
+    g_autofree char *dev = NULL;
+    uint8_t fresh[LATE_LEN], stale[0x100 * 6];
+    QTestState *qts;
+    int64_t tc0, tc;
+    gsize pos, neg;
+    int i, fd;
+
+    fd = g_file_open_tmp("sun4u-cs4231-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    dev = g_strdup_printf("wav,id=snd0,path=%s,out.frequency=8000,"
+                          "out.channels=2,out.format=s16,timer-period=10000",
+                          wav);
+    qts = setup(dev);
+
+    memset(stale, ULAW_NEG, sizeof(stale));
+    qtest_memwrite(qts, BUF_RAM, stale, sizeof(stale));
+    memset(fresh, ULAW_POS, sizeof(fresh));
+    for (i = 0; i < 6; i++) {
+        qtest_memwrite(qts, BUF_RAM + 0x100 * i, fresh, sizeof(fresh));
+    }
+
+    /* two buffers loaded at the start, then one on each TC */
+    eb_write(qts, PDMA, EB_CSR, EB_GO);
+    codec_write(qts, CODEC, CS_PFMT, CS_PFMT_ULAW_8K);
+    eb_load(qts, PDMA, BUF_RAM, LATE_LEN);
+    eb_load(qts, PDMA, BUF_RAM + 0x100, LATE_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN);
+    tc0 = wait_tc_at(qts, PDMA, 50);
+    handle(qts, PDMA, INO_PLAY);
+    eb_load(qts, PDMA, BUF_RAM + 0x200, LATE_LEN);
+
+    /* the second TC, due 5 ms after the first, comes 1 ms late */
+    late_tc(qts, tc0, tc0 + 5 * MS, 1);
+    handle(qts, PDMA, INO_PLAY);
+    eb_load(qts, PDMA, BUF_RAM + 0x300, LATE_LEN);
+
+    /* the third buffer follows the second: its TC 10 ms after the first */
+    tc = wait_tc_at(qts, PDMA, 30);
+    tc_after(tc, tc0, 10);
+    handle(qts, PDMA, INO_PLAY);
+    eb_load(qts, PDMA, BUF_RAM + 0x400, LATE_LEN);
+
+    /*
+     * The fourth TC, due at 15 ms, comes 6 ms late: 2 ms of it are made up
+     * for, the fifth buffer plays from 19 ms, its TC at 24 ms
+     */
+    late_tc(qts, tc, tc0 + 15 * MS, 6);
+    g_assert_cmphex(eb_read(qts, PDMA, EB_CSR) &
+                    (EB_A_LOADED | EB_NA_LOADED), ==, EB_A_LOADED);
+    handle(qts, PDMA, INO_PLAY);
+
+    /* none loaded on it: that TC comes 1 ms late, the codec dry */
+    late_tc(qts, tc0 + 21 * MS, tc0 + 24 * MS, 1);
+    g_assert_cmphex(eb_read(qts, PDMA, EB_CSR) &
+                    (EB_A_LOADED | EB_NA_LOADED), ==, 0);
+    handle(qts, PDMA, INO_PLAY);
+    eb_load(qts, PDMA, BUF_RAM + 0x500, LATE_LEN);
+
+    /* the sixth plays from when that TC was due: its TC at 29 ms */
+    tc = wait_tc_at(qts, PDMA, 30);
+    tc_after(tc, tc0, 29);
+    handle(qts, PDMA, INO_PLAY);
+    qtest_clock_step(qts, 300 * MS);
+    qtest_quit(qts);
+
+    /* all six buffers, nothing of what they held before */
+    wav_signs(wav, &pos, &neg);
+    g_assert_cmpuint(neg, ==, 0);
+    g_assert_cmpuint(pos, ==, LATE_LEN * 6);
+    unlink(wav);
+}
+
 /* Bytes equal to val in len bytes at addr */
 static gsize count_bytes(QTestState *qts, uint64_t addr, gsize len,
                          uint8_t val)
@@ -707,6 +835,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("sun4u-cs4231/playback", test_playback);
     qtest_add_func("sun4u-cs4231/late-tc", test_late_tc);
+    qtest_add_func("sun4u-cs4231/late-timer", test_late_timer);
     qtest_add_func("sun4u-cs4231/capture", test_capture);
     qtest_add_func("sun4u-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4u-cs4231/reset", test_reset);
