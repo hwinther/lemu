@@ -62,7 +62,12 @@
  * less that lateness, up to CS4231_LATE_NS (not before the codec ran
  * dry): when the driver would have loaded it had the TC come on time.
  * Otherwise a driver that loads one buffer per TC lost the host's timer
- * latency on every buffer.
+ * latency on every buffer. A buffer loaded within CS4231_LATE_NS of the
+ * codec running dry follows on without a gap, whatever made it late: on
+ * the chip the driver answers the TC while the FIFO still plays, and an
+ * emulated CPU answers later than a real one. Solaris 10's mixer, one
+ * buffer per TC after a run dry, answered each TC about 1 ms late in
+ * TCG, and its 48 kHz stream played at 41 kHz with a gap each time.
  *
  * Capture writes what the codec recorded into the current buffer; its TC
  * comes when it is full, and it moves on to the next one at once.
@@ -573,17 +578,25 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
         } else if (addr == EB_ADDR && !was_running && s->codec.voice &&
                    s->codec.play_running && e->tc_at < 0) {
             /*
-             * Loaded after the codec ran dry: it plays from now on, and
-             * its TC comes when it has played, not a callback period on
-             * (above). It is taken at the next callback or by then. The
-             * TC it answers was due when the codec ran dry: if the host
-             * ran its timer late, the driver saw it that much late, and
-             * on the chip would have loaded that much earlier, so the
-             * buffer plays from then (up to CS4231_LATE_NS earlier).
+             * Loaded after the codec ran dry: its TC comes when it has
+             * played, not a callback period on (above). It is taken at
+             * the next callback or by then. Loaded within CS4231_LATE_NS
+             * of the codec running dry, it follows on from there without
+             * a gap: on the chip the TC comes when the engine has fetched
+             * the last of the buffer, before the codec has played it, and
+             * the driver answers in the FIFO's time; an emulated CPU takes
+             * longer (a Solaris 10 guest about 1 ms), and a gap each time
+             * played its one-buffer-per-TC stream at 85% of its rate.
+             * Loaded later, it plays from its load, or from when the TC
+             * it answers was due if the host ran that timer late (the
+             * driver saw it that much late), up to CS4231_LATE_NS.
              */
-            late = MIN(e->tc_late, CS4231_LATE_NS);
-            e->take_at = cs4231_codec_play_resume(&s->codec,
-                                                  MAX(now - late, end),
+            if (now - end <= CS4231_LATE_NS) {
+                late = now - end;
+            } else {
+                late = MIN(e->tc_late, CS4231_LATE_NS);
+            }
+            e->take_at = cs4231_codec_play_resume(&s->codec, now - late,
                                                   e->count);
             trace_cs4231_ebus_resume(e->addr, e->count, e->tc_late);
             e->tc_late = 0;
