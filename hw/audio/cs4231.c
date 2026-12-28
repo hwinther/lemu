@@ -79,6 +79,18 @@
  * and a process in AUDIO_DRAIN (SimCity's audiomixer) sleeps for ever.
  * Taking a short buffer ahead would raise both at once.
  *
+ * A buffer that ends with no next one loaded raises PI with the PMI, in
+ * one interrupt: the APC's PI marks the end of a buffer as well as the
+ * move of the next one. Solaris 2.6's audiocs depends on it: when the
+ * last queued buffer's PI finds nothing more to load and the count still
+ * nonzero, the driver marks the buffer as in flight and ignores PMI while
+ * it is; only a later PI with the count at 0 marks it played. A close()
+ * without AUDIO_DRAIN (dd or cat to /dev/audio) waits for that, and slept
+ * for ever with the PMI alone. With AUDIO_DRAIN the driver takes another
+ * path and acts on the PMI; the PI then finds nothing to do. Linux 2.2's
+ * empty pair (below) already ends with a PI of its own and keeps its
+ * separate PMI.
+ *
  * The codec's own interrupt flags, INT in the status register and PI in
  * I24, are set with the APC's playback interrupts (PI and PMI), not by
  * the codec's playback counter (I14/I15, IEN in I10), which is not
@@ -188,6 +200,7 @@ struct CSState {
     bool play_late;         /* taking a buffer loaded just after PMI */
     int64_t pi_at;          /* PI is due then, CS_PI_AT_START, or -1 */
     int64_t pmi_at;         /* PMI is due then, or -1 */
+    bool pmi_pi;            /* PI comes with that PMI: a buffer ended */
     QEMUTimer *irq_timer;   /* raises them when they are due */
     bool cap_next;          /* the next capture registers are loaded */
     bool cap_moved;         /* the current one moved in, its CI not yet */
@@ -315,8 +328,13 @@ static void cs_play_irqs(CSState *s)
         if (s->pmi_at >= 0 && !pi_pending && !s->play_next) {
             if (now >= s->pmi_at) {
                 s->regs[CS_CSR] |= APC_PMI;
+                if (s->pmi_pi) {
+                    /* the last buffer ended: its PI with the PMI */
+                    s->regs[CS_CSR] |= APC_PI;
+                }
                 cs4231_codec_play_irq(&s->codec);
                 s->pmi_at = -1;
+                s->pmi_pi = false;
                 trace_cs4231_play_empty();
             } else {
                 next = MIN(next, s->pmi_at);
@@ -352,6 +370,7 @@ static void cs_play_next(CSState *s)
         s->play_next = false;
         /* loaded before the pipe ran empty: no PMI, the PI then */
         s->pmi_at = -1;
+        s->pmi_pi = false;
         if (s->pi_at < 0) {
             s->pi_at = at + (s->play_late ? CS_LATE_PI_NS : 0);
         }
@@ -361,7 +380,9 @@ static void cs_play_next(CSState *s)
         }
         trace_cs4231_play_next(s->regs[CS_PVA], s->regs[CS_PC]);
     } else {
+        /* the buffer ends with nothing to follow: PI and PMI then */
         s->pmi_at = at;
+        s->pmi_pi = true;
     }
     cs_play_irqs(s);
 }
@@ -402,6 +423,7 @@ static void cs_play_dma_error(CSState *s)
     s->play_next = false;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->pmi_pi = false;
     cs_update_irq(s);
 }
 
@@ -437,6 +459,7 @@ static void cs_play_feed(void *opaque, int64_t now)
                            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) +
                        (s->play_late ? CS_LATE_PI_NS : 0);
             s->pmi_at = -1;
+            s->pmi_pi = false;
             trace_cs4231_play_next(s->regs[CS_PVA], pc);
             cs_play_irqs(s);
         }
@@ -481,6 +504,7 @@ static void cs_play_abort(CSState *s)
     s->play_next = false;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->pmi_pi = false;
     cs4231_codec_play_drop(&s->codec, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
@@ -637,6 +661,7 @@ static void cs_reset(DeviceState *d)
     s->buf_taken = 0;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->pmi_pi = false;
     s->cap_next = false;
     s->cap_moved = false;
     timer_del(s->irq_timer);
@@ -849,6 +874,7 @@ static int cs_pre_load(void *opaque)
     s->buf_taken = 0;
     s->pi_at = -1;
     s->pmi_at = -1;
+    s->pmi_pi = false;
     s->cap_next = false;
     s->cap_moved = false;
     return 0;
@@ -918,6 +944,28 @@ static const VMStateDescription vmstate_cs4231_fifo = {
     }
 };
 
+/*
+ * A PMI still due that brings the last buffer's PI with it: without it
+ * the destination raises the PMI alone, and Solaris's close() sleeps
+ */
+static bool cs_pmi_pi_needed(void *opaque)
+{
+    CSState *s = opaque;
+
+    return s->pmi_pi;
+}
+
+static const VMStateDescription vmstate_cs4231_pmi_pi = {
+    .name = "cs4231/pmi-pi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = cs_pmi_pi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(pmi_pi, CSState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 /* A loaded next capture buffer, or a moved one still due its CI */
 static bool cs_capture_needed(void *opaque)
 {
@@ -961,6 +1009,7 @@ static const VMStateDescription vmstate_cs4231 = {
         &vmstate_cs4231_irqs,
         &vmstate_cs4231_fifo,
         &vmstate_cs4231_capture,
+        &vmstate_cs4231_pmi_pi,
         NULL
     }
 };
