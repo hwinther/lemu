@@ -69,6 +69,16 @@
  * buffer per TC after a run dry, answered each TC about 1 ms late in
  * TCG, and its 48 kHz stream played at 41 kHz with a gap each time.
  *
+ * The two add up, and a later answer loses only what it is later: a
+ * buffer loaded in answer to a TC (within 50 ms of it) plays from when
+ * the codec ran dry, or from its load less the TC's lateness (up to
+ * CS4231_LATE_NS) and CS4231_LATE_NS more, whichever is later, as the
+ * chip leaves a gap of only what the driver was later than its FIFO. A
+ * TC's lateness counts from when the codec ran dry, also when the engine
+ * took the buffer at its TC timer. A buffer loaded with no TC to answer
+ * starts a new stream, from its load (or follows on within CS4231_LATE_NS
+ * of the codec running dry, as above).
+ *
  * Capture writes what the codec recorded into the current buffer; its TC
  * comes when it is full, and it moves on to the next one at once.
  */
@@ -133,7 +143,12 @@ typedef struct EbdmaEngine {
     uint32_t done_len;      /* playback: and its length */
     int64_t take_at;        /* playback: a resumed buffer is taken by then */
     int64_t tc_late;        /* playback: the last TC was raised this late */
+    int64_t tc_due;         /* playback: when the codec gets to tc_at's TC */
+    int64_t tc_raised;      /* playback: the TC no load has answered, or -1 */
 } EbdmaEngine;
+
+/* A buffer loaded this long after the last TC starts a new stream */
+#define EB_ANSWER_NS    (NANOSECONDS_PER_SECOND / 20)
 
 OBJECT_DECLARE_SIMPLE_TYPE(CSEbusState, CS4231_EBUS)
 
@@ -236,7 +251,8 @@ static bool eb_play_irqs(CSEbusState *s)
     if (e->tc_at >= 0 && !(e->csr & EB_RESET)) {
         if (now >= e->tc_at) {
             e->tc = true;
-            e->tc_late = now - e->tc_at;
+            e->tc_late = now - MIN(e->tc_due, e->tc_at);
+            e->tc_raised = now;
             e->tc_at = -1;
             raised = true;
             cs4231_codec_play_irq(&s->codec);
@@ -298,6 +314,8 @@ static void eb_play_done(CSEbusState *s, int64_t now)
 {
     EbdmaEngine *e = &s->eng[EB_PLAY];
 
+    /* the codec has played it then; a take at the TC timer comes later */
+    e->tc_due = s->codec.play_end;
     e->tc_at = MAX(s->codec.play_end, now);
     e->take_at = -1;
     e->done_end = e->addr;
@@ -471,6 +489,7 @@ static void eb_engine_reset(CSEbusState *s, int n)
     e->tc_at = -1;
     e->take_at = -1;
     e->tc_late = 0;
+    e->tc_raised = -1;
     if (n == EB_PLAY) {
         timer_del(s->tc_timer);
         if (had) {
@@ -515,7 +534,7 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
 {
     EbdmaEngine *e = &s->eng[n];
     bool was_running;
-    int64_t now, end, late;
+    int64_t now, end, late, slack;
     bool feed;
 
     trace_cs4231_ebus_dma_write(n, addr, val);
@@ -587,19 +606,30 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
              * the driver answers in the FIFO's time; an emulated CPU takes
              * longer (a Solaris 10 guest about 1 ms), and a gap each time
              * played its one-buffer-per-TC stream at 85% of its rate.
-             * Loaded later, it plays from its load, or from when the TC
-             * it answers was due if the host ran that timer late (the
-             * driver saw it that much late), up to CS4231_LATE_NS.
+             * In answer to a TC the driver has CS4231_LATE_NS from when
+             * it saw the TC, which the host may have raised late (up to
+             * CS4231_LATE_NS of that counts): loaded later, it leaves a
+             * gap of only what it was later than that. Making the gap
+             * all of the answer's time once it was over the window lost
+             * 2 ms more for an answer 2.1 ms late than for one 1.9 ms
+             * late: Solaris 10's mixer played 97.2-98.9% of its rate in
+             * the lab that way, 99.2-99.8% with only the late part lost.
+             * A load with no TC to answer (none raised since the last
+             * load, or the last over 50 ms ago) starts a new stream from
+             * its load.
              */
-            if (now - end <= CS4231_LATE_NS) {
-                late = now - end;
-            } else {
-                late = MIN(e->tc_late, CS4231_LATE_NS);
+            slack = 0;
+            if (e->tc_raised >= 0 && now - e->tc_raised <= EB_ANSWER_NS) {
+                slack = CS4231_LATE_NS + MIN(e->tc_late, CS4231_LATE_NS);
+            } else if (now - end <= CS4231_LATE_NS) {
+                slack = CS4231_LATE_NS;
             }
+            late = MIN(MAX(now - end, 0), slack);
             e->take_at = cs4231_codec_play_resume(&s->codec, now - late,
                                                   e->count);
             trace_cs4231_ebus_resume(e->addr, e->count, e->tc_late);
             e->tc_late = 0;
+            e->tc_raised = -1;
         }
         eb_play_irqs(s);
     } else {
@@ -700,6 +730,8 @@ static void eb_reset(DeviceState *d)
     s->eng[EB_CAP].tc_at = -1;
     s->eng[EB_PLAY].take_at = -1;
     s->eng[EB_CAP].take_at = -1;
+    s->eng[EB_PLAY].tc_raised = -1;
+    s->eng[EB_CAP].tc_raised = -1;
     s->auxio = 0;
     timer_del(s->tc_timer);
     eb_play_update(s);
@@ -716,11 +748,14 @@ static int eb_post_load(void *opaque, int version_id)
     }
     cs4231_codec_post_load(&s->codec);
     /*
-     * not migrated: a resumed buffer is taken at the next callback, and
-     * one loaded after a late TC plays from its load
+     * not migrated: a resumed buffer is taken at the next callback, one
+     * loaded after a late TC plays from its load, and a TC still due is
+     * late from when it is due
      */
     s->eng[EB_PLAY].take_at = -1;
     s->eng[EB_PLAY].tc_late = 0;
+    s->eng[EB_PLAY].tc_due = s->eng[EB_PLAY].tc_at;
+    s->eng[EB_PLAY].tc_raised = -1;
     eb_play_update(s);
     eb_cap_update(s);
     eb_play_irqs(s);
@@ -792,6 +827,8 @@ static void cs4231_ebus_init(Object *obj)
     s->eng[EB_CAP].tc_at = -1;
     s->eng[EB_PLAY].take_at = -1;
     s->eng[EB_CAP].take_at = -1;
+    s->eng[EB_PLAY].tc_raised = -1;
+    s->eng[EB_CAP].tc_raised = -1;
 }
 
 static void cs4231_ebus_finalize(Object *obj)

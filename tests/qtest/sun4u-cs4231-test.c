@@ -23,9 +23,10 @@
  * - late-tc: Solaris 10's mixer keeps one buffer loaded and loads the
  *   next one on each TC. Answered late once, after the codec ran dry, it
  *   loads one 5 ms buffer per TC from then on: the first, loaded 7 ms
- *   after the codec ran dry, plays from its load and raises its TC 5 ms
- *   later, not at the next 10 ms audio callback (which kept the stream at
- *   one buffer per callback); each of the others, loaded 1 ms after its
+ *   after the codec ran dry, plays from 2 ms before its load (the
+ *   driver's 2 ms to answer) and raises its TC 3 ms after it, not at the
+ *   next 10 ms audio callback (which kept the stream at one buffer per
+ *   callback); each of the others, loaded 1 ms after its
  *   TC, follows on from that TC, its own TC 4 ms after the load. The
  *   buffers are filled after their address is loaded, as NetBSD does, and
  *   all of them are played, none of what was there before.
@@ -424,7 +425,7 @@ static void test_late_tc(void)
         addr = BUF_RAM + 0x100 * (i + 2);
         eb_load(qts, PDMA, addr, LATE_LEN);
         qtest_memwrite(qts, addr, fresh, sizeof(fresh));
-        g_assert_cmpint(wait_tc(qts, PDMA, 30), ==, (i ? 4 : 5));
+        g_assert_cmpint(wait_tc(qts, PDMA, 30), ==, (i ? 4 : 3));
         g_assert_cmpuint(eb_read(qts, PDMA, EB_COUNT), ==, 0);
         qtest_clock_step(qts, 1000 * 1000);
     }
