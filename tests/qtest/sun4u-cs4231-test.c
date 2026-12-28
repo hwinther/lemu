@@ -20,6 +20,13 @@
  *   8000 Hz, with the second current; until then NA_LOADED reads set.
  *   The second TC 100 ms later, with nothing loaded. The wav file has
  *   both buffers, every sample in order.
+ * - late-tc: Solaris 10's mixer keeps one buffer loaded and loads the
+ *   next one on each TC. Answered late once, after the codec ran dry, it
+ *   loads one 5 ms buffer per TC from then on: each must play from its
+ *   load and raise its TC 5 ms later, not wait for the next 10 ms audio
+ *   callback (which kept the stream at one buffer per callback). The
+ *   buffers are filled after their address is loaded, as NetBSD does, and
+ *   all of them are played, none of what was there before.
  * - capture: two buffers filled with u-law silence; TC and the capture
  *   interrupt when each is full, the second 100 ms after the first, and
  *   nothing written past them.
@@ -334,6 +341,91 @@ static void test_playback(void)
     unlink(wav);
 }
 
+#define LATE_LEN        40              /* 5 ms at 8000 Hz */
+#define LATE_BUFS       8
+
+/* Frames above and below zero in the wav file */
+static void wav_signs(const char *path, gsize *pos, gsize *neg)
+{
+    g_autofree uint8_t *wav = NULL;
+    gsize len, i;
+    int16_t l;
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&wav, &len, NULL));
+    g_assert_cmpuint(len, >, 44);
+    *pos = *neg = 0;
+    for (i = 44; i + 4 <= len; i += 4) {
+        l = lduw_le_p(wav + i);
+        g_assert_cmpint(l, ==, (int16_t)lduw_le_p(wav + i + 2));
+        *pos += l > 0;
+        *neg += l < 0;
+    }
+}
+
+static void test_late_tc(void)
+{
+    g_autofree char *wav = NULL;
+    g_autofree char *dev = NULL;
+    uint8_t fresh[LATE_LEN], stale[0x100 * (LATE_BUFS + 2)];
+    QTestState *qts;
+    gsize pos, neg;
+    uint32_t addr;
+    int i, fd;
+
+    fd = g_file_open_tmp("sun4u-cs4231-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    dev = g_strdup_printf("wav,id=snd0,path=%s,out.frequency=8000,"
+                          "out.channels=2,out.format=s16,timer-period=10000",
+                          wav);
+    qts = setup(dev);
+
+    /* what the buffers held before: heard only if taken before the fill */
+    memset(stale, ULAW_NEG, sizeof(stale));
+    qtest_memwrite(qts, BUF_RAM, stale, sizeof(stale));
+    memset(fresh, ULAW_POS, sizeof(fresh));
+    qtest_memwrite(qts, BUF_RAM, fresh, sizeof(fresh));
+    qtest_memwrite(qts, BUF_RAM + 0x100, fresh, sizeof(fresh));
+
+    /* two buffers loaded, as at the start of a stream */
+    eb_write(qts, PDMA, EB_CSR, EB_GO);
+    codec_write(qts, CODEC, CS_PFMT, CS_PFMT_ULAW_8K);
+    eb_load(qts, PDMA, BUF_RAM, LATE_LEN);
+    eb_load(qts, PDMA, BUF_RAM + 0x100, LATE_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN);
+    wait_tc(qts, PDMA, 50);
+
+    /* the first TC answered after the second buffer played too */
+    qtest_clock_step(qts, 12 * 1000 * 1000);
+    g_assert_cmphex(eb_read(qts, PDMA, EB_CSR) &
+                    (EB_A_LOADED | EB_NA_LOADED), ==, 0);
+    g_assert_cmphex(codec_read(qts, CODEC, 11) & 0x40, ==, 0x40);
+
+    /* one buffer per TC from then on, each loaded 1 ms after the TC */
+    for (i = 0; i < LATE_BUFS; i++) {
+        handle(qts, PDMA, INO_PLAY);
+        addr = BUF_RAM + 0x100 * (i + 2);
+        eb_load(qts, PDMA, addr, LATE_LEN);
+        qtest_memwrite(qts, addr, fresh, sizeof(fresh));
+        g_assert_cmpint(wait_tc(qts, PDMA, 30), ==, 5);
+        g_assert_cmpuint(eb_read(qts, PDMA, EB_COUNT), ==, 0);
+        qtest_clock_step(qts, 1000 * 1000);
+    }
+
+    /* none loaded after the last: the stream ends, PUR, no more TC */
+    handle(qts, PDMA, INO_PLAY);
+    qtest_clock_step(qts, 300 * 1000 * 1000);
+    g_assert_false(eb_read(qts, PDMA, EB_CSR) & EB_TC);
+    g_assert_false(requested(qts, INO_PLAY));
+    g_assert_cmphex(codec_read(qts, CODEC, 11) & 0x40, ==, 0x40);
+    qtest_quit(qts);
+
+    wav_signs(wav, &pos, &neg);
+    g_assert_cmpuint(neg, ==, 0);
+    g_assert_cmpuint(pos, ==, LATE_LEN * (LATE_BUFS + 2));
+    unlink(wav);
+}
+
 /* Bytes equal to val in len bytes at addr */
 static gsize count_bytes(QTestState *qts, uint64_t addr, gsize len,
                          uint8_t val)
@@ -614,6 +706,7 @@ int main(int argc, char **argv)
 
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("sun4u-cs4231/playback", test_playback);
+    qtest_add_func("sun4u-cs4231/late-tc", test_late_tc);
     qtest_add_func("sun4u-cs4231/capture", test_capture);
     qtest_add_func("sun4u-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4u-cs4231/reset", test_reset);
