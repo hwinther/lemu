@@ -183,11 +183,17 @@ void cs4231_codec_play_stopped(CS4231Codec *c, int64_t now)
 void cs4231_codec_play_run(CS4231Codec *c, bool run, int64_t now)
 {
     if (run && !c->play_running) {
-        /* the codec goes on after what it still has to play */
+        /*
+         * The codec goes on after what it still has to play. While it
+         * still plays, what it is given next follows on without a gap,
+         * however late the model takes it (at a DMA engine's TC timer or
+         * an audio callback that the host ran late): the chip's DMA
+         * engine fetches it before the codec gets there.
+         */
+        c->play_resumed = c->play_follows = c->play_end > now;
         c->play_start = MAX(now, c->play_end);
         c->play_end = c->play_start;
         c->play_units = 0;
-        c->play_resumed = false;
     } else if (!run && c->play_running) {
         cs4231_codec_play_stopped(c, now);
     }
@@ -294,11 +300,27 @@ uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now)
 
     /*
      * The codec starts when it asks for its first samples: now. A codec
-     * that resumed after running dry asked when the buffer was loaded.
+     * that resumed after running dry asked when the buffer was loaded,
+     * and one that went on playing when it got to them.
      */
-    if (c->play_units == 0 && !c->play_resumed && now > c->play_start) {
-        c->play_start = now;
-        c->play_end = now;
+    if (c->play_units == 0 && now > c->play_start) {
+        if (c->play_follows) {
+            /*
+             * Up to CS4231_LATE_NS: beyond that, the codec goes on from
+             * now less that, so that the driver keeps the rest of the
+             * next buffer's time to answer its TC. Making up for a whole
+             * buffer would raise that TC at once, and a driver that loads
+             * one buffer per TC would lose its second buffer for good.
+             */
+            trace_cs4231_play_late(now - c->play_start);
+            if (now - c->play_start > CS4231_LATE_NS) {
+                c->play_start = now - CS4231_LATE_NS;
+                c->play_end = c->play_start;
+            }
+        } else if (!c->play_resumed) {
+            c->play_start = now;
+            c->play_end = now;
+        }
     }
     /* up to 50 ms ahead of the codec, which may start in the future */
     rate = cs_play_rate(c);
@@ -316,6 +338,7 @@ int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t now, uint32_t len)
     c->play_end = c->play_start;
     c->play_units = 0;
     c->play_resumed = true;
+    c->play_follows = false;
     return c->play_start +
         muldiv64(len / unit_in, NANOSECONDS_PER_SECOND, cs_play_rate(c));
 }

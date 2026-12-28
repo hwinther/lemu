@@ -33,6 +33,8 @@
 #define CS4231_FIFO     16384           /* bytes: > 50 ms at 48 kHz stereo */
 #define CS4231_DREGS    32
 #define CS4231_DRAIN_NS (200 * SCALE_MS) /* well past the 50 ms taken ahead */
+/* how late a timer the host ran late may be and still be made up for */
+#define CS4231_LATE_NS  (2 * SCALE_MS)
 #define CS4231_CAP_TICK_NS (10 * SCALE_MS) /* the capture clock's tick */
 #define CS4231_CAP_STEPS   10              /* DMA writes a tick */
 #define CS4231_CAP_BLOCK   8192            /* bytes: > four ticks at 48 kHz */
@@ -115,6 +117,7 @@ struct CS4231Codec {
     int play_freq;
     bool play_running;      /* since play_start, without a gap */
     bool play_resumed;      /* play_start is fixed before the first take */
+    bool play_follows;      /* ... where what was played before ended */
     int64_t play_start;     /* QEMU_CLOCK_VIRTUAL ns */
     uint64_t play_units;    /* taken since play_start */
     int64_t play_drain;     /* the voice stays on until then */
