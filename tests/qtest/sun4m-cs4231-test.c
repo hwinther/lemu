@@ -7,7 +7,8 @@
  * its interrupts enabled, and then playback on in the codec (PEN). Driven
  * by the virtual clock, the APC must take the first buffer (PI, the next
  * registers free again: PD), take the second one when the first has been
- * played and then run empty (PMI, PM), in real time at 8000 Hz, with each
+ * played and then run empty (PMI, PM, and the second buffer's PI with
+ * them), in real time at 8000 Hz, with each
  * of those interrupts at SBus level 5, the CPU's level 9, as on the real
  * machine and as OpenBIOS's "intr" 9 says. The samples must reach the
  * audiodev decoded, all of them, also when the driver turns the DMA off as
@@ -237,20 +238,23 @@ static void test_playback(void)
     g_assert_true(level_pending(qts, CS_LEVEL));
     qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
 
-    /* No third buffer: the pipe runs empty when the second has played */
+    /*
+     * No third buffer: the pipe runs empty when the second has played, and
+     * the second buffer's end gives a PI with the PMI
+     */
     t2 = wait_csr(qts, APC_PMI, 300);
     g_assert_cmpint(t2, >=, 80);
     g_assert_cmpint(t2, <=, 130);
     csr = qtest_readl(qts, APC_CSR);
-    g_assert_cmphex(csr & (APC_IP | APC_PM | APC_PD), ==,
-                    APC_IP | APC_PM | APC_PD);
+    g_assert_cmphex(csr & (APC_IP | APC_PI | APC_PM | APC_PD), ==,
+                    APC_IP | APC_PI | APC_PM | APC_PD);
     g_assert_cmpuint(qtest_readl(qts, APC_PC), ==, 0);
     g_assert_cmphex(qtest_readl(qts, APC_PVA), ==,
                     BUF_DVMA + BUF2_OFFSET + BUF_LEN);
     g_assert_true(level_pending(qts, CS_LEVEL));
 
-    /* At once PMI cleared and the DMA off, as a driver may: quiet */
-    qtest_writel(qts, APC_CSR, APC_PMI);
+    /* At once PI and PMI cleared and the DMA off, as a driver may: quiet */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI);
     g_assert_false(qtest_readl(qts, APC_CSR) & APC_IP);
     g_assert_false(level_pending(qts, CS_LEVEL));
     /* The backend still plays what was taken ahead; then the file */
@@ -387,12 +391,14 @@ static void test_short_buffer(void)
 
     /*
      * PI cleared, nothing more loaded: the buffer has long been played,
-     * so PMI comes at once, as an interrupt of its own
+     * so PMI comes at once, as an interrupt of its own, with the PI of
+     * the buffer's end
      */
     qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
     g_assert_cmpint(wait_csr(qts, APC_PMI, 20), ==, 0);
     csr = qtest_readl(qts, APC_CSR);
-    g_assert_cmphex(csr & (APC_IP | APC_PI | APC_PM), ==, APC_IP | APC_PM);
+    g_assert_cmphex(csr & (APC_IP | APC_PI | APC_PM | APC_PD), ==,
+                    APC_IP | APC_PI | APC_PM | APC_PD);
     g_assert_true(level_pending(qts, CS_LEVEL));
     qtest_quit(qts);
 }
@@ -482,13 +488,15 @@ static void test_load_on_pd(void)
             qtest_writel(qts, APC_PNC, SHORT_LEN);
             loaded = true;
         }
-        if (csr & APC_PI) {
+        if ((csr & (APC_PI | APC_PMI)) == APC_PI) {
             npi++;
             qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
         }
         if (csr & APC_PMI) {
+            /* the last buffer's end: its PI with the PMI */
+            g_assert_true(csr & APC_PI);
             npmi++;
-            qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+            qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
         }
         qtest_clock_step(qts, 1000 * 1000);
     }
@@ -726,9 +734,12 @@ static void test_migrate(void)
     g_assert_cmphex(csr & (APC_PI | APC_PMI), ==, APC_PI);
     g_assert_true(level_pending(dst, CS_LEVEL));
 
-    /* The driver clears the PI; the buffer plays out, then PMI */
+    /*
+     * The driver clears the PI; the buffer plays out, then PMI, with the
+     * PI of the buffer's end (the cs4231/pmi-pi subsection)
+     */
     qtest_writel(dst, APC_CSR, APC_PI | APC_ENABLES);
-    g_assert_cmpint(wait_csr(dst, APC_PMI, 100), <=, 20);
+    g_assert_cmpint(wait_csr(dst, APC_PMI | APC_PI, 100), <=, 20);
     g_assert_true(level_pending(dst, CS_LEVEL));
     qtest_quit(dst);
     unlink(path);
@@ -782,7 +793,8 @@ static void test_codec_int(void)
     g_assert_cmphex(codec_read(qts, CS_IRQSTAT), ==, 0);
 
     /*
-     * No next buffer: PMI sets them again; a status write clears INT and
+     * No next buffer: PMI (with the end's PI) sets them again; a status
+     * write clears INT and
      * I24's PI, CI and TI
      */
     wait_csr(qts, APC_PMI, 300);
@@ -794,7 +806,7 @@ static void test_codec_int(void)
     g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_ALL, ==, 0);
     /* the line still follows the APC */
     g_assert_true(level_pending(qts, CS_LEVEL));
-    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
     g_assert_false(level_pending(qts, CS_LEVEL));
     qtest_quit(qts);
 }
@@ -1306,7 +1318,10 @@ static void test_moved_unload(void)
     csr = qtest_readl(qts, APC_CSR);
     g_assert_cmphex(csr & (APC_PD | APC_PM), ==, APC_PD | APC_PM);
 
-    /* The short buffer alone: its PI, then PMI about 5 ms on */
+    /*
+     * The short buffer alone: its PI, then PMI about 5 ms on, with the PI
+     * of its end; none for the unloaded one, which would hold the PMI back
+     */
     qtest_writel(qts, APC_PNVA, BUF_DVMA + BUF2_OFFSET);
     qtest_writel(qts, APC_PNC, SHORT_LEN);
     qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
@@ -1318,7 +1333,7 @@ static void test_moved_unload(void)
     qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
     t = wait_csr(qts, APC_PMI, 100);
     g_assert_cmpint(t, <=, 20);
-    g_assert_false(qtest_readl(qts, APC_CSR) & APC_PI);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_PI);
     qtest_quit(qts);
 }
 
@@ -1815,12 +1830,65 @@ static void test_zero_reload(void)
     t = wait_csr(qts, APC_PI, 100);
     g_assert_cmpint(t, <=, 20);
     qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    t = wait_csr(qts, APC_PMI | APC_PI, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI));
+    qtest_quit(qts);
+}
+
+/*
+ * Solaris 2.6's close() of /dev/audio without AUDIO_DRAIN (dd or cat to
+ * /dev/audio): in the last buffer's PI the driver loads nothing more,
+ * reads the count (nonzero: the codec has just started the buffer) and
+ * the CSR, and then ignores PMI until a PI shows the count at 0. The end
+ * of the buffer must give that PI, with the PMI, in one interrupt.
+ */
+static void test_end_pi(void)
+{
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+    uint32_t csr;
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    t = wait_csr(qts, APC_PI, 100);
+    g_assert_cmpint(t, <=, 20);
+
+    /* The driver's PI: acknowledged, the count read, nothing loaded */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), >, BUF_LEN / 2);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_PI | APC_PMI | APC_PM | APC_PD), ==, APC_PD);
+
+    /* The buffer's end: PI and PMI in one interrupt, the count at 0 */
     t = wait_csr(qts, APC_PMI, 300);
     g_assert_cmpint(t, >=, 80);
     g_assert_cmpint(t, <=, 130);
-    qtest_writel(qts, APC_CSR, APC_PMI | APC_ENABLES);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_IP | APC_PI | APC_PMI | APC_PM | APC_PD), ==,
+                    APC_IP | APC_PI | APC_PMI | APC_PM | APC_PD);
+    g_assert_cmpuint(qtest_readl(qts, APC_PC), ==, 0);
+    g_assert_true(level_pending(qts, CS_LEVEL));
+
+    /* Both acknowledged: quiet, no other PI or PMI */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    g_assert_false(level_pending(qts, CS_LEVEL));
     qtest_clock_step(qts, 200 * 1000 * 1000);
-    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI));
+    g_assert_false(qtest_readl(qts, APC_CSR) & (APC_PI | APC_PMI | APC_IP));
     qtest_quit(qts);
 }
 
@@ -1849,6 +1917,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/moved-unload", test_moved_unload);
     qtest_add_func("sun4m-cs4231/zero-end", test_zero_end);
     qtest_add_func("sun4m-cs4231/zero-reload", test_zero_reload);
+    qtest_add_func("sun4m-cs4231/end-pi", test_end_pi);
     qtest_add_func("sun4m-cs4231/capture", test_capture);
     qtest_add_func("sun4m-cs4231/capture-halt", test_capture_halt);
     qtest_add_func("sun4m-cs4231/capture-formats", test_capture_formats);
