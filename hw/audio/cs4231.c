@@ -69,6 +69,19 @@
  * address, and the IOMMU's level 15 interrupt, which SunOS never clears,
  * froze the machine.
  *
+ * A buffer loaded after the pipe ran empty in the middle of a stream
+ * (the driver answered a PI later than a buffer; PEN and the DMA still
+ * on, the codec dry for at most 50 ms) is taken at once, as the APC does,
+ * and plays from its load, or without a gap when loaded within
+ * CS4231_LATE_NS of the codec running dry. It waited for the next audio
+ * callback, and each such underrun lost up to a callback period more:
+ * Solaris 9's mixer, with 5.7 ms buffers, lost 1% of its 48 kHz stream
+ * that way on a busy host. The model takes it, and raises its PI,
+ * CS_TAKE_NS after the load, as the codec's clock already runs from
+ * then: a driver that writes the same pair again in the same interrupt
+ * (Linux 2.2, below) still loads it once. A buffer loaded with the codec
+ * dry for longer starts at the next callback, as after PEN.
+ *
  * The interrupts are not raised when the samples are taken but when the
  * codec clock gets to that point, as on the real chip: PI when the
  * codec starts on the next buffer, PMI when it has played the last one.
@@ -204,7 +217,14 @@ struct CSState {
     QEMUTimer *irq_timer;   /* raises them when they are due */
     bool cap_next;          /* the next capture registers are loaded */
     bool cap_moved;         /* the current one moved in, its CI not yet */
+    bool dry;               /* the pipe ran empty with the DMA on and PEN */
+    int64_t take_at;        /* irq_timer takes a resumed buffer, or -1 */
 };
+
+/* The codec dry this long or more: a buffer loaded then starts a stream */
+#define CS_RESUME_NS    (NANOSECONDS_PER_SECOND / 20)
+/* A buffer loaded after the pipe ran empty is taken this long after */
+#define CS_TAKE_NS      (NANOSECONDS_PER_SECOND / 1000)
 
 /*
  * pi_at for a buffer moved from the next registers into empty current
@@ -341,6 +361,9 @@ static void cs_play_irqs(CSState *s)
             }
         }
     }
+    if (s->take_at >= 0) {
+        next = MIN(next, s->take_at);
+    }
     if (next != INT64_MAX) {
         timer_mod(s->irq_timer, next);
     } else {
@@ -349,9 +372,22 @@ static void cs_play_irqs(CSState *s)
     cs_update_irq(s);
 }
 
+static void cs_play_feed(void *opaque, int64_t now);
+
 static void cs_irq_timer(void *opaque)
 {
-    cs_play_irqs(opaque);
+    CSState *s = opaque;
+
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (s->take_at >= 0 && now >= s->take_at) {
+        /* a buffer loaded after the pipe ran empty: taken, its PI */
+        s->take_at = -1;
+        if (s->codec.voice && s->codec.play_running) {
+            cs_play_feed(s, now);
+        }
+    }
+    cs_play_irqs(s);
 }
 
 /*
@@ -406,6 +442,10 @@ static bool cs_play_end_load(CSState *s)
 
 static void cs_play_update(CSState *s)
 {
+    if (!cs_play_fetch(s)) {
+        /* paused, or the DMA or PEN off: no longer an underrun */
+        s->dry = false;
+    }
     cs4231_codec_play_run(&s->codec, cs_play_active(s),
                           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
     cs_update_irq(s);
@@ -494,6 +534,7 @@ static void cs_play_feed(void *opaque, int64_t now)
     /* after a gap the clock starts again with the next buffer */
     if (!cs_play_active(s)) {
         cs4231_codec_play_stopped(&s->codec, now);
+        s->dry = cs_play_fetch(s);
     }
 }
 
@@ -502,6 +543,8 @@ static void cs_play_abort(CSState *s)
 {
     s->regs[CS_PC] = 0;
     s->play_next = false;
+    s->dry = false;
+    s->take_at = -1;
     s->pi_at = -1;
     s->pmi_at = -1;
     s->pmi_pi = false;
@@ -664,6 +707,8 @@ static void cs_reset(DeviceState *d)
     s->pmi_pi = false;
     s->cap_next = false;
     s->cap_moved = false;
+    s->dry = false;
+    s->take_at = -1;
     timer_del(s->irq_timer);
     cs_play_update(s);
 }
@@ -700,7 +745,7 @@ static void cs_mem_write(void *opaque, hwaddr addr,
 {
     CSState *s = opaque;
     uint32_t saddr, csr;
-    bool was_go, was_cgo, was_on, feed, late;
+    bool was_go, was_cgo, was_on, feed, late, moved;
     int64_t now, play_end;
 
     saddr = addr >> 2;
@@ -805,6 +850,8 @@ static void cs_mem_write(void *opaque, hwaddr addr,
         late = s->pmi_at < 0 && !(s->regs[CS_CSR] & APC_PMI);
         feed = s->play_next && s->regs[CS_PC] == 0 &&
                now < play_end + (late ? CS_LATE_NS : 0);
+        was_on = s->codec.play_running;
+        moved = false;
         if (s->play_next && s->regs[CS_PC] == 0 && s->pi_at < 0) {
             /*
              * The current registers are empty and no PI is due: the pair
@@ -821,6 +868,7 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             s->buf_taken = 0;
             s->play_next = false;
             s->pi_at = CS_PI_AT_START;
+            moved = true;
         }
         cs_play_update(s);
         /*
@@ -848,6 +896,19 @@ static void cs_mem_write(void *opaque, hwaddr addr,
             }
             cs_play_feed(s, now);
             s->play_late = false;
+        } else if (moved && !was_on && s->dry && s->codec.voice &&
+                   s->codec.play_running && now >= play_end &&
+                   now - play_end < CS_RESUME_NS) {
+            /*
+             * Loaded longer after the pipe ran empty than that, in the
+             * middle of a stream: taken at once (see the top), and it
+             * plays from its load
+             */
+            cs4231_codec_play_resume(&s->codec,
+                                     now - MIN(now - play_end, CS4231_LATE_NS),
+                                     s->regs[CS_PC]);
+            s->dry = false;
+            s->take_at = now + CS_TAKE_NS;
         }
         /* a PMI still due waits while a next buffer is loaded */
         cs_play_irqs(s);
