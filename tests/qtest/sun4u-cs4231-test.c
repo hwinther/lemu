@@ -23,6 +23,9 @@
  * - capture: two buffers filled with u-law silence; TC and the capture
  *   interrupt when each is full, the second 100 ms after the first, and
  *   nothing written past them.
+ * - capture-gain: the input gain and source in I0 and I1 (the microphone
+ *   with its 20 dB on the left, the line input on the right): the codec
+ *   takes them (its trace), and a buffer of silence stays silent.
  * - reset: RESET drops the buffers and the interrupt; nothing more moves.
  * - openbios: under OpenBIOS the codec is in the ebus' I/O space at 0x7000.
  *
@@ -81,6 +84,10 @@
 #define CS_MODE2        0x40
 #define CS_PEN          0x01
 #define CS_CEN          0x02
+#define CS_LADC         0
+#define CS_RADC         1
+#define CS_ADC_MIC      0x80
+#define CS_ADC_MGE      0x20
 
 #define BUF_RAM         0x100000ULL
 #define BUF_LEN         800             /* 100 ms at 8000 Hz */
@@ -392,6 +399,47 @@ static void test_capture(void)
     qtest_quit(qts);
 }
 
+static void test_capture_gain(void)
+{
+    uint8_t fill[BUF_LEN];
+    g_autofree char *log = NULL;
+    g_autofree char *dev = NULL;
+    g_autofree char *trace = NULL;
+    QTestState *qts;
+    int64_t t;
+    int fd;
+
+    fd = g_file_open_tmp("sun4u-cs4231-gain-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    dev = g_strdup_printf("none,id=snd0 -trace cs4231_capture_input -D %s",
+                          log);
+    qts = setup(dev);
+    memset(fill, CAP_FILL, sizeof(fill));
+    qtest_memwrite(qts, BUF_RAM, fill, sizeof(fill));
+    codec_write(qts, CODEC, CS_MODE, CS_MODE2);
+    codec_write(qts, CODEC, CS_PFMT, CS_PFMT_ULAW_8K);
+    codec_write(qts, CODEC, CS_CFMT, CS_FMT_ULAW);
+    codec_write(qts, CODEC, CS_LADC, CS_ADC_MIC | CS_ADC_MGE | 12);
+    codec_write(qts, CODEC, CS_RADC, 3);
+
+    eb_write(qts, CDMA, EB_CSR, EB_RESET);
+    eb_write(qts, CDMA, EB_CSR, EB_GO | EB_WRITE);
+    eb_load(qts, CDMA, BUF_RAM, BUF_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_CEN);
+    t = wait_tc(qts, CDMA, 300);
+    g_assert_cmpint(t, >=, 80);
+    g_assert_cmpint(t, <=, 130);
+    g_assert_cmpuint(count_bytes(qts, BUF_RAM, BUF_LEN, SILENCE_ULAW), ==,
+                     BUF_LEN);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    unlink(log);
+    g_assert_nonnull(strstr(trace, "input left mic gain 12 boost 20 dB, "
+                                   "right line gain 3 boost 0 dB"));
+}
+
 /* RESET drops the buffers and a pending TC; nothing more is written */
 static void test_reset(void)
 {
@@ -471,6 +519,7 @@ int main(int argc, char **argv)
     g_test_init(&argc, &argv, NULL);
     qtest_add_func("sun4u-cs4231/playback", test_playback);
     qtest_add_func("sun4u-cs4231/capture", test_capture);
+    qtest_add_func("sun4u-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4u-cs4231/reset", test_reset);
     qtest_add_func("sun4u-cs4231/openbios", test_openbios);
     ret = g_test_run();
