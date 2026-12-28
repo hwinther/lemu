@@ -52,6 +52,11 @@
  *   output fed back into the DAC doubles it, in the recording and in the
  *   wav file.
  * - openbios: under OpenBIOS the codec is in the ebus' I/O space at 0x7000.
+ * - answer-rate: 48 kHz 16-bit stereo, one 5.7 ms buffer loaded at a
+ *   time, each TC answered 1 ms late with the next, as Solaris 10's mixer
+ *   on an emulated CPU does after it once ran dry: the 350 TCs of 2 s
+ *   come in 2 s. With a gap of the answer's time after each buffer, the
+ *   stream played at 85% of its rate (298 TCs).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -830,6 +835,52 @@ static void test_mix(void)
     }
 }
 
+#define RATE_PFMT_S16_48K   0x5c        /* S16LE stereo, 24.576 MHz / 512 */
+#define RATE_LEN            1096        /* 274 frames: 5.7 ms at 48 kHz */
+#define RATE_MS             2000
+#define RATE_TCS            (RATE_MS * 48 / (RATE_LEN / 4))     /* 350 */
+
+/*
+ * The TCs in RATE_MS of virtual time while the driver keeps one buffer
+ * loaded and answers each TC answer_ns after it with the next
+ */
+static int answer_tcs(const char *audiodev, int64_t answer_ns)
+{
+    QTestState *qts = setup(audiodev);
+    int64_t now, end, answer = -1;
+    int tcs = 0, next = 1;
+
+    eb_write(qts, PDMA, EB_CSR, EB_GO);
+    codec_write(qts, CODEC, CS_PFMT, RATE_PFMT_S16_48K);
+    eb_load(qts, PDMA, BUF_RAM, RATE_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN);
+    now = qtest_clock_step(qts, 1);
+    end = now + RATE_MS * MS;
+    while (now < end) {
+        now = qtest_clock_step(qts, STEP_NS);
+        if (answer < 0 && (eb_read(qts, PDMA, EB_CSR) & EB_TC)) {
+            answer = now + answer_ns;
+            tcs++;
+        }
+        if (answer >= 0 && now >= answer) {
+            handle(qts, PDMA, INO_PLAY);
+            eb_load(qts, PDMA, BUF_RAM + 0x800 * (next++ & 1), RATE_LEN);
+            answer = -1;
+        }
+    }
+    qtest_quit(qts);
+    return tcs;
+}
+
+static void test_answer_rate(void)
+{
+    int tcs;
+
+    tcs = answer_tcs("none,id=snd0,out.frequency=48000", MS);
+    g_test_message("none: %d TCs of %d", tcs, RATE_TCS);
+    g_assert_cmpint(abs(tcs - RATE_TCS), <=, 2);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -843,6 +894,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4u-cs4231/reset", test_reset);
     qtest_add_func("sun4u-cs4231/mix", test_mix);
     qtest_add_func("sun4u-cs4231/openbios", test_openbios);
+    qtest_add_func("sun4u-cs4231/answer-rate", test_answer_rate);
     ret = g_test_run();
     if (obp_file) {
         unlink(obp_file);
