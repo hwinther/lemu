@@ -15,6 +15,13 @@
  * soon as the pipe is empty: a wav file with the right values for exactly
  * the length of the two buffers.
  *
+ * underrun-resume: a 10 ms buffer whose PI the driver answers with
+ * nothing, so the pipe runs empty (PI and PMI); the next buffer, loaded
+ * 1 ms later, is taken at once with its PI, and plays from where the
+ * codec ran dry (its PMI 9 ms after the load), not from the next audio
+ * callback (a 20 ms period here). One loaded 105 ms after the pipe ran
+ * empty starts a stream, at the next callback.
+ *
  * The capture cases at the end record the audiodev's input (silence from
  * -audiodev none) through the APC's capture registers; capture-gain sets
  * the input gain and source in I0 and I1 and checks that the codec takes
@@ -341,6 +348,67 @@ static void test_underrun(void)
     /* I11 stays read only */
     codec_write(qts, CS_ESI, 0x00);
     g_assert_true(codec_read(qts, CS_ESI) & CS_ESI_PUR);
+    qtest_quit(qts);
+}
+
+#define RESUME_LEN      80              /* 10 ms at 8000 Hz */
+
+static void test_underrun_resume(void)
+{
+    uint8_t buf[RESUME_LEN];
+    QTestState *qts;
+    int64_t t;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0,timer-period=20000");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + 0x100, buf, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + 0x200, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, RESUME_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+
+    /* Its PI answered with nothing: the pipe runs empty 10 ms later */
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    t = wait_csr(qts, APC_PMI, 100);
+    g_assert_cmpint(t, >=, 9);
+    g_assert_cmpint(t, <=, 11);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+
+    /*
+     * The next buffer 1 ms later: its PI soon, not at the callback. It is
+     * within the 5 ms in which a late buffer leaves no gap, where the PI
+     * waits 2 ms for the driver to be out of its write.
+     */
+    qtest_clock_step(qts, 1000 * 1000);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + 0x100);
+    qtest_writel(qts, APC_PNC, RESUME_LEN);
+    t = wait_csr(qts, APC_PI, 100);
+    g_assert_cmpint(t, <=, 2);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_PD);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+
+    /* It plays from where the codec ran dry: empty 9 ms after the load */
+    t += wait_csr(qts, APC_PMI, 100);
+    g_assert_cmpint(t, >=, 8);
+    g_assert_cmpint(t, <=, 10);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+
+    /* 105 ms later the next one starts a stream: at the next callback */
+    qtest_clock_step(qts, 105 * 1000 * 1000);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + 0x200);
+    qtest_writel(qts, APC_PNC, RESUME_LEN);
+    t = wait_csr(qts, APC_PI, 100);
+    g_assert_cmpint(t, >=, 1);
+    g_assert_cmpint(t, <=, 20);
     qtest_quit(qts);
 }
 
@@ -2151,6 +2219,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/playback", test_playback);
     qtest_add_func("sun4m-cs4231/stop-reset", test_stop_reset);
     qtest_add_func("sun4m-cs4231/underrun", test_underrun);
+    qtest_add_func("sun4m-cs4231/underrun-resume", test_underrun_resume);
     qtest_add_func("sun4m-cs4231/short-buffer", test_short_buffer);
     qtest_add_func("sun4m-cs4231/short-tail", test_short_tail);
     qtest_add_func("sun4m-cs4231/load-on-pd", test_load_on_pd);
