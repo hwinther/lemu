@@ -16,6 +16,10 @@ cs4231_capture_dma_error(uint32_t va, uint32_t count) "capture buffer unwritable
 cs4231_capture_format(int freq, int channels, int fmt) "capture %d Hz, %d channels, format %d"
 cs4231_capture_silence(uint32_t got, uint32_t frames) "capture input had %u frames, %u filled with silence"
 cs4231_capture_input(const char *lsrc, unsigned lgain, unsigned lboost, const char *rsrc, unsigned rgain, unsigned rboost) "input left %s gain %u boost %u dB, right %s gain %u boost %u dB"
+cs4231_mix(int on) "the codec mixes its output: %d"
+cs4231_mixer_input(const char *input, unsigned lmute, unsigned lgain, unsigned rmute, unsigned rgain) "mixer %s left mute %u gain %u, right mute %u gain %u"
+cs4231_loopback(unsigned on, unsigned atten) "digital loopback %u attenuation %u"
+cs4231_mix_input_drop(uint32_t frames) "input %u frames ahead of the mixer dropped"
 
 # cs4231-ebus.c
 cs4231_ebus_dma_read(int n, uint64_t reg, uint32_t val) "engine %d reg 0x%"PRIx64": 0x%08x"
