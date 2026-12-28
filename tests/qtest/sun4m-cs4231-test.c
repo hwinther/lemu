@@ -20,6 +20,17 @@
  * the input gain and source in I0 and I1 and checks that the codec takes
  * them (its trace) and that silence stays silence.
  *
+ * The mixer cases at the very end use the codec's internal paths: the
+ * post-mixed DAC output as the record source (I0/I1 source 3), with the
+ * DAC's attenuation and mute, and the digital loopback (LBE and LBA in
+ * I13), which with that source feeds the mixer's output back into the
+ * DAC: a 6 dB loopback doubles a steady tone (1 / (1 - 0.5)). The wav
+ * backend has no input, so the analog inputs AUX1 and LINE add silence;
+ * mix-playback plays the two buffers with AUX1 unmuted, through the
+ * codec's own mixer, and the wav file must still hold every sample in
+ * place, without a gap. mix-registers checks the reset values (the
+ * mixer's inputs muted) and how the codec reads the mixer registers.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -167,9 +178,14 @@ static void check_wav(const char *path)
     }
 }
 
-static void test_playback(void)
+#define CS_LAUX1        2
+#define CS_RAUX1        3
+
+static void do_playback(bool mixing)
 {
     g_autofree char *wav = NULL;
+    g_autofree char *log = NULL;
+    g_autofree char *trace = NULL;
     uint8_t buf[BUF_LEN];
     QTestState *qts;
     uint32_t csr;
@@ -179,9 +195,18 @@ static void test_playback(void)
     fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.wav", &wav, NULL);
     g_assert_cmpint(fd, >=, 0);
     close(fd);
+    fd = g_file_open_tmp("sun4m-cs4231-mixplay-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
     qts = qtest_initf("-machine SS-5,audiodev=snd0 "
                       "-audiodev wav,id=snd0,path=%s,out.frequency=8000,"
-                      "out.channels=2,out.format=s16", wav);
+                      "out.channels=2,out.format=s16 -trace cs4231_mix -D %s",
+                      wav, log);
+    if (mixing) {
+        /* AUX1 unmuted at 0 dB: the codec mixes its output itself */
+        codec_write(qts, CS_LAUX1, 0x08);
+        codec_write(qts, CS_RAUX1, 0x08);
+    }
 
     /* Before anything is loaded: the pipe is empty, no interrupt */
     csr = qtest_readl(qts, APC_CSR);
@@ -262,6 +287,14 @@ static void test_playback(void)
     qtest_quit(qts);
     check_wav(wav);
     unlink(wav);
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    unlink(log);
+    g_assert_true(!!strstr(trace, "the codec mixes its output: 1") == mixing);
+}
+
+static void test_playback(void)
+{
+    do_playback(false);
 }
 
 /*
@@ -977,10 +1010,10 @@ static void test_migrate_fifo(void)
  * too: Solaris 8 and 9 write 0x88 to it and check. Its neighbours and the
  * read only registers come first, as they were before I3 could be read.
  */
-#define CS_AUX2_L       2
-#define CS_AUX2_R       3
-#define CS_AUX1_L       4
-#define CS_AUX1_R       5
+#define CS_AUX1_L       2
+#define CS_AUX1_R       3
+#define CS_AUX2_L       4
+#define CS_AUX2_R       5
 #define CS_VERSION      25
 
 static void test_registers(void)
@@ -990,12 +1023,12 @@ static void test_registers(void)
     uint8_t ver = codec_read(qts, CS_VERSION);
 
     /* The other auxiliary inputs read back, each its own value */
-    codec_write(qts, CS_AUX2_L, 0x9f);
-    codec_write(qts, CS_AUX1_L, 0x84);
-    codec_write(qts, CS_AUX1_R, 0x85);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
-    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
-    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x85);
+    codec_write(qts, CS_AUX1_L, 0x9f);
+    codec_write(qts, CS_AUX2_L, 0x84);
+    codec_write(qts, CS_AUX2_R, 0x85);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x84);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x85);
 
     /* I11 and I25 ignore writes; idle, I11 has only PUR */
     codec_write(qts, CS_ESI, 0xff);
@@ -1004,17 +1037,18 @@ static void test_registers(void)
     g_assert_cmphex(codec_read(qts, CS_VERSION), ==, ver);
 
     /* I3: what was written, and its neighbours keep theirs */
-    codec_write(qts, CS_AUX2_R, 0x88);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x88);
-    codec_write(qts, CS_AUX2_R, 0x1f);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0x1f);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x9f);
-    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x84);
+    codec_write(qts, CS_AUX1_R, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x88);
+    codec_write(qts, CS_AUX1_R, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x1f);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x9f);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x84);
 
-    /* A reset clears it, as it does the others */
+    /* A reset mutes them again, at 0 dB (the datasheet's 1xx0 1000) */
     qtest_writel(qts, APC_CSR, 0x1);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0);
-    g_assert_cmphex(codec_read(qts, CS_AUX2_R), ==, 0);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_L), ==, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_AUX1_R), ==, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_AUX2_L), ==, 0x88);
     qtest_quit(qts);
 }
 
@@ -1892,6 +1926,224 @@ static void test_end_pi(void)
     qtest_quit(qts);
 }
 
+/*
+ * The codec's internal paths. The play buffer is on a third page, so
+ * that playback and capture run at once: u-law 8000 Hz mono playback of
+ * a steady PCM_VALUE, and 16-bit big-endian stereo capture of the
+ * post-mixed DAC output. Capture starts 30 ms into the 100 ms tone, so
+ * the 25 ms it records lie inside it.
+ */
+#define CS_LDAC         6
+#define CS_RDAC         7
+#define CS_LOOPBACK     13
+#define CS_LLINE        18
+#define CS_RLINE        19
+#define CS_ADC_MIXED    0xc0
+#define CS_LBE          0x01
+#define PLAY3_OFFSET    0x2000
+#define CAP_FRAMES      (BUF_LEN / 4)
+
+/*
+ * Play the tone with the DAC at dac (I6/I7) and the loopback at lb (I13),
+ * record the mixed output, and return the frames recorded (left and right)
+ * and the wav file's frames
+ */
+static void mix_run(uint8_t dac, uint8_t lb, int16_t *cap, const char *wav)
+{
+    uint8_t buf[BUF_LEN];
+    uint8_t raw[BUF_LEN];
+    QTestState *qts;
+    int i;
+
+    qts = qtest_initf("-machine SS-5,audiodev=snd0 "
+                      "-audiodev wav,id=snd0,path=%s,out.frequency=8000,"
+                      "out.channels=2,out.format=s16", wav);
+    for (i = 0; i < 3; i++) {
+        qtest_writel(qts, IOPTE_TABLE + 4 * i,
+                     ((BUF_RAM + i * BUF2_OFFSET) >> 4) | 0x6);
+    }
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, CAP_FILL, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + PLAY3_OFFSET, buf, sizeof(buf));
+
+    codec_write(qts, CS_MODE, CS_MODE2);
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    codec_write(qts, CS_CFMT, CS_FMT_S16BE_ST);
+    codec_write(qts, CS_LDAC, dac);
+    codec_write(qts, CS_RDAC, dac);
+    codec_write(qts, CS_LADC, CS_ADC_MIXED);
+    codec_write(qts, CS_RADC, CS_ADC_MIXED);
+    codec_write(qts, CS_LOOPBACK, lb);
+
+    qtest_writel(qts, APC_PNVA, BUF_DVMA + PLAY3_OFFSET);
+    qtest_writel(qts, APC_PNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    qtest_clock_step(qts, 30 * 1000 * 1000);
+
+    qtest_writel(qts, APC_CNVA, BUF_DVMA);
+    qtest_writel(qts, APC_CNC, BUF_LEN);
+    qtest_writel(qts, APC_CSR, APC_ENABLES | APC_CENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN | CS_CEN);
+    wait_csr(qts, APC_CMI, 200);
+    qtest_memread(qts, BUF_RAM, raw, sizeof(raw));
+    for (i = 0; i < 2 * CAP_FRAMES; i++) {
+        cap[i] = lduw_be_p(raw + 2 * i);
+    }
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    qtest_quit(qts);
+}
+
+/* The largest sample in the wav file, and that left and right agree */
+static int wav_peak(const char *path)
+{
+    g_autofree uint8_t *wav = NULL;
+    gsize len, i;
+    int peak = 0;
+
+    g_assert_true(g_file_get_contents(path, (gchar **)&wav, &len, NULL));
+    g_assert_cmpuint(lduw_le_p(wav + 22), ==, 2);
+    for (i = 44; i + 4 <= len; i += 4) {
+        int16_t l = lduw_le_p(wav + i), r = lduw_le_p(wav + i + 2);
+
+        g_assert_cmpint(l, ==, r);
+        peak = MAX(peak, abs(l));
+    }
+    return peak;
+}
+
+/*
+ * Every recorded frame, left and right, within 2 of value. When the mixer
+ * starts with capture (nothing else had it on), its first frame's ADC
+ * sample is from before it ran: silence.
+ */
+static void check_cap(const int16_t *cap, int value, bool starts)
+{
+    int i = 0;
+
+    if (starts) {
+        g_assert_cmpint(cap[0], ==, 0);
+        g_assert_cmpint(cap[1], ==, 0);
+        i = 2;
+    }
+    for (; i < 2 * CAP_FRAMES; i++) {
+        g_assert_cmpint(cap[i], >=, value - 2);
+        g_assert_cmpint(cap[i], <=, value + 2);
+    }
+}
+
+/*
+ * The post-mixed DAC output as the record source: capture records what
+ * the DAC plays, after its attenuation: the tone at 0 dB, the tone 6 dB
+ * down (four 1.5 dB steps), silence with the DAC muted.
+ */
+static void test_mix_record(void)
+{
+    g_autofree char *wav = NULL;
+    int16_t cap[2 * CAP_FRAMES];
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-mix-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    mix_run(0x00, 0, cap, wav);
+    check_cap(cap, PCM_VALUE, true);
+    g_assert_cmpint(wav_peak(wav), ==, PCM_VALUE);
+
+    mix_run(0x04, 0, cap, wav);
+    check_cap(cap, PCM_VALUE * 0.50119, true);    /* 10^(-6 / 20) */
+    g_assert_cmpint(abs(wav_peak(wav) - (int)(PCM_VALUE * 0.50119)), <=, 2);
+
+    mix_run(0x80, 0, cap, wav);
+    check_cap(cap, 0, true);
+    g_assert_cmpint(wav_peak(wav), ==, 0);
+    unlink(wav);
+}
+
+/*
+ * The digital loopback with the mixed output recorded: the ADC's samples,
+ * 6 dB down (LBA 4), are added to the DAC's, so the steady tone settles at
+ * PCM_VALUE / (1 - 10^(-6 / 20)), in the recording and in what is played.
+ * With LBE clear the LBA does nothing.
+ */
+static void test_mix_loopback(void)
+{
+    g_autofree char *wav = NULL;
+    int16_t cap[2 * CAP_FRAMES];
+    int expect = PCM_VALUE / (1 - 0.50119);
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-loop-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+
+    mix_run(0x00, 4 << 2 | CS_LBE, cap, wav);
+    check_cap(cap, expect, false);
+    g_assert_cmpint(abs(wav_peak(wav) - expect), <=, 2);
+
+    mix_run(0x00, 4 << 2, cap, wav);
+    check_cap(cap, PCM_VALUE, true);
+    g_assert_cmpint(wav_peak(wav), ==, PCM_VALUE);
+    unlink(wav);
+}
+
+/* Playback through the codec's own mixer: every sample, without a gap */
+static void test_mix_playback(void)
+{
+    do_playback(true);
+}
+
+/*
+ * The mixer's inputs and the loopback, as the codec reads them (its
+ * trace): AUX1 and LINE start muted, each channel's mute and gain, and
+ * the codec mixes its output while one of them, or the loopback, is on.
+ */
+static void test_mix_registers(void)
+{
+    g_autofree char *log = NULL;
+    g_autofree char *trace = NULL;
+    g_auto(GStrv) on = NULL;
+    g_auto(GStrv) off = NULL;
+    QTestState *qts;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-mixreg-XXXXXX", &log, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    qts = qtest_initf("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0 "
+                      "-trace cs4231_mix -trace cs4231_mixer_input "
+                      "-trace cs4231_loopback -D %s", log);
+    g_assert_cmphex(codec_read(qts, CS_LLINE), ==, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_RLINE), ==, 0x88);
+    g_assert_cmphex(codec_read(qts, CS_LOOPBACK), ==, 0);
+
+    codec_write(qts, CS_LAUX1, 0x03);
+    codec_write(qts, CS_LAUX1, 0x83);
+    codec_write(qts, CS_RLINE, 0x1f);
+    codec_write(qts, CS_RLINE, 0x9f);
+    codec_write(qts, CS_LOOPBACK, 0x3f << 2 | CS_LBE);
+    codec_write(qts, CS_LOOPBACK, 0);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+    g_assert_nonnull(strstr(trace, "mixer aux1 left mute 0 gain 3, "
+                                   "right mute 1 gain 8"));
+    g_assert_nonnull(strstr(trace, "mixer line left mute 1 gain 8, "
+                                   "right mute 0 gain 31"));
+    g_assert_nonnull(strstr(trace, "digital loopback 1 attenuation 63"));
+    g_assert_nonnull(strstr(trace, "digital loopback 0 attenuation 0"));
+    /* on and off three times, not at reset */
+    on = g_strsplit(trace, "the codec mixes its output: 1", -1);
+    off = g_strsplit(trace, "the codec mixes its output: 0", -1);
+    g_assert_cmpint(g_strv_length(on), ==, 4);
+    g_assert_cmpint(g_strv_length(off), ==, 4);
+    unlink(log);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -1924,6 +2176,10 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4m-cs4231/capture-error", test_capture_error);
     qtest_add_func("sun4m-cs4231/capture-migrate", test_capture_migrate);
+    qtest_add_func("sun4m-cs4231/mix-record", test_mix_record);
+    qtest_add_func("sun4m-cs4231/mix-loopback", test_mix_loopback);
+    qtest_add_func("sun4m-cs4231/mix-playback", test_mix_playback);
+    qtest_add_func("sun4m-cs4231/mix-registers", test_mix_registers);
 
     return g_test_run();
 }

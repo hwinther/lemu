@@ -27,6 +27,11 @@
  *   with its 20 dB on the left, the line input on the right): the codec
  *   takes them (its trace), and a buffer of silence stays silent.
  * - reset: RESET drops the buffers and the interrupt; nothing more moves.
+ * - mix: the post-mixed DAC output as the record source (I0/I1 source 3)
+ *   while a u-law tone plays, recorded in 16-bit stereo: the tone; and
+ *   with the digital loopback on (LBE, LBA 6 dB down in I13) the mixed
+ *   output fed back into the DAC doubles it, in the recording and in the
+ *   wav file.
  * - openbios: under OpenBIOS the codec is in the ebus' I/O space at 0x7000.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -512,6 +517,97 @@ static void test_openbios(void)
     qtest_quit(qts);
 }
 
+#define CS_LADC_MIXED   0xc0
+#define CS_LOOPBACK     13
+#define CS_LBE          0x01
+#define CS_FMT_S16BE_ST 0xd0
+#define PLAY3_OFFSET    0x2000
+#define CAP_FRAMES      (BUF_LEN / 4)
+
+/*
+ * Play the tone with the loopback at lb (I13) and record 25 ms of the
+ * mixed output from 30 ms in; return its frames and the wav file's peak
+ */
+static int mix_run(uint8_t lb, int16_t *cap)
+{
+    g_autofree char *wav = NULL;
+    g_autofree char *dev = NULL;
+    g_autofree uint8_t *data = NULL;
+    uint8_t buf[BUF_LEN];
+    QTestState *qts;
+    gsize len, i;
+    int fd, peak = 0;
+
+    fd = g_file_open_tmp("sun4u-cs4231-mix-XXXXXX.wav", &wav, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    dev = g_strdup_printf("wav,id=snd0,path=%s,out.frequency=8000,"
+                          "out.channels=2,out.format=s16", wav);
+    qts = setup(dev);
+    memset(buf, CAP_FILL, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM + PLAY3_OFFSET, buf, sizeof(buf));
+
+    codec_write(qts, CODEC, CS_MODE, CS_MODE2);
+    codec_write(qts, CODEC, CS_PFMT, CS_PFMT_ULAW_8K);
+    codec_write(qts, CODEC, CS_CFMT, CS_FMT_S16BE_ST);
+    codec_write(qts, CODEC, CS_LADC, CS_LADC_MIXED);
+    codec_write(qts, CODEC, CS_RADC, CS_LADC_MIXED);
+    codec_write(qts, CODEC, CS_LOOPBACK, lb);
+
+    eb_write(qts, PDMA, EB_CSR, EB_RESET);
+    eb_write(qts, PDMA, EB_CSR, EB_GO);
+    eb_load(qts, PDMA, BUF_RAM + PLAY3_OFFSET, BUF_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN);
+    qtest_clock_step(qts, 30 * 1000 * 1000);
+
+    eb_write(qts, CDMA, EB_CSR, EB_RESET);
+    eb_write(qts, CDMA, EB_CSR, EB_GO | EB_WRITE);
+    eb_load(qts, CDMA, BUF_RAM, BUF_LEN);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN | CS_CEN);
+    wait_tc(qts, CDMA, 100);
+    qtest_memread(qts, BUF_RAM, buf, sizeof(buf));
+    for (i = 0; i < 2 * CAP_FRAMES; i++) {
+        cap[i] = lduw_be_p(buf + 2 * i);
+    }
+    qtest_clock_step(qts, 200 * 1000 * 1000);
+    qtest_quit(qts);
+
+    g_assert_true(g_file_get_contents(wav, (gchar **)&data, &len, NULL));
+    for (i = 44; i + 4 <= len; i += 4) {
+        int16_t l = lduw_le_p(data + i), r = lduw_le_p(data + i + 2);
+
+        g_assert_cmpint(l, ==, r);
+        peak = MAX(peak, abs(l));
+    }
+    unlink(wav);
+    return peak;
+}
+
+static void test_mix(void)
+{
+    int16_t cap[2 * CAP_FRAMES];
+    int expect = PCM_VALUE / (1 - 0.50119);    /* 1 / (1 - 10^(-6/20)) */
+    int i;
+
+    /*
+     * The mixed output: the tone. The mixer starts with capture, and its
+     * first ADC sample is from before it ran: silence.
+     */
+    g_assert_cmpint(mix_run(0, cap), ==, PCM_VALUE);
+    g_assert_cmpint(cap[0], ==, 0);
+    for (i = 2; i < 2 * CAP_FRAMES; i++) {
+        g_assert_cmpint(cap[i], ==, PCM_VALUE);
+    }
+
+    /* The loopback adds the recorded output to the DAC's samples */
+    g_assert_cmpint(abs(mix_run(4 << 2 | CS_LBE, cap) - expect), <=, 2);
+    for (i = 0; i < 2 * CAP_FRAMES; i++) {
+        g_assert_cmpint(abs(cap[i] - expect), <=, 2);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -521,6 +617,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4u-cs4231/capture", test_capture);
     qtest_add_func("sun4u-cs4231/capture-gain", test_capture_gain);
     qtest_add_func("sun4u-cs4231/reset", test_reset);
+    qtest_add_func("sun4u-cs4231/mix", test_mix);
     qtest_add_func("sun4u-cs4231/openbios", test_openbios);
     ret = g_test_run();
     if (obp_file) {
