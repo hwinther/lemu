@@ -39,6 +39,24 @@
  * position: A_LOADED and the address and count of the buffer the codec
  * plays, NA_LOADED while the one after it is loaded.
  *
+ * A buffer loaded after the codec ran dry (the driver answered the last
+ * TC after the codec had played everything it had, with no next buffer
+ * loaded) plays from the load on: the engine, idle, fetches at once, and
+ * the codec, in underrun, takes the samples as they come. Its TC comes
+ * when it has played, as for any other buffer; the engine takes it from
+ * memory at the next audio callback or at that TC, whichever comes first,
+ * not in the register write, since NetBSD fills a buffer after it loads
+ * its address. Starting it at the next audio callback instead, as before,
+ * locked a driver that keeps one buffer loaded into one buffer per
+ * callback period: Solaris 10's mixer loads one 5.7 ms buffer per TC, so
+ * one late TC left it playing 57% of the time with a 10 ms callback,
+ * until the stream ended. The real engine's TC comes when it has fetched
+ * the last of the buffer, in 64-byte bursts as the codec's 16-sample
+ * FIFO drains, a fraction of a millisecond before the codec has played
+ * it; the model raises it when the codec has. Solaris's audiocs takes
+ * TC with a zero count as all of the buffer gone to the codec, and waits
+ * 1 ms for the engine's FIFO to drain before it resets the engine.
+ *
  * Capture writes what the codec recorded into the current buffer; its TC
  * comes when it is full, and it moves on to the next one at once.
  */
@@ -101,6 +119,7 @@ typedef struct EbdmaEngine {
     int64_t tc_at;          /* playback: the TC of the buffer taken last */
     uint32_t done_end;      /* playback: that buffer's end address */
     uint32_t done_len;      /* playback: and its length */
+    int64_t take_at;        /* playback: a resumed buffer is taken by then */
 } EbdmaEngine;
 
 OBJECT_DECLARE_SIMPLE_TYPE(CSEbusState, CS4231_EBUS)
@@ -190,11 +209,15 @@ static void eb_cap_update(CSEbusState *s)
                              eb_go(s, EB_CAP) && cs4231_codec_cen(&s->codec));
 }
 
-/* Raise the playback TC when it is due, or set the timer for it */
+/*
+ * Raise the playback TC when it is due, and set the timer for the next TC
+ * or for the take of a resumed buffer
+ */
 static bool eb_play_irqs(CSEbusState *s)
 {
     EbdmaEngine *e = &s->eng[EB_PLAY];
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t next = INT64_MAX;
     bool raised = false;
 
     if (e->tc_at >= 0 && !(e->csr & EB_RESET)) {
@@ -205,10 +228,15 @@ static bool eb_play_irqs(CSEbusState *s)
             cs4231_codec_play_irq(&s->codec);
             trace_cs4231_ebus_tc(EB_PLAY, e->done_end, 0);
         } else {
-            timer_mod(s->tc_timer, e->tc_at);
+            next = e->tc_at;
         }
     }
-    if (e->tc_at < 0) {
+    if (e->take_at >= 0) {
+        next = MIN(next, e->take_at);
+    }
+    if (next != INT64_MAX) {
+        timer_mod(s->tc_timer, next);
+    } else {
         timer_del(s->tc_timer);
     }
     eb_update_irq(s);
@@ -217,13 +245,23 @@ static bool eb_play_irqs(CSEbusState *s)
 
 static void eb_play_feed(void *opaque, int64_t now);
 
-/* The codec got to the next buffer: its TC, and the engine takes the next */
+/*
+ * The codec got to the next buffer: its TC, and the engine takes the next;
+ * or a resumed buffer is due to have been taken in full
+ */
 static void eb_tc_timer(void *opaque)
 {
     CSEbusState *s = opaque;
+    EbdmaEngine *e = &s->eng[EB_PLAY];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool take = e->take_at >= 0 && now >= e->take_at;
 
-    if (eb_play_irqs(s) && s->codec.voice && s->codec.play_running) {
-        eb_play_feed(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+    if (take) {
+        e->take_at = -1;
+    }
+    if ((eb_play_irqs(s) || take) && s->codec.voice &&
+        s->codec.play_running) {
+        eb_play_feed(s, now);
     }
 }
 
@@ -247,6 +285,7 @@ static void eb_play_done(CSEbusState *s, int64_t now)
     EbdmaEngine *e = &s->eng[EB_PLAY];
 
     e->tc_at = MAX(s->codec.play_end, now);
+    e->take_at = -1;
     e->done_end = e->addr;
     e->done_len = e->taken;
     eb_next(e);
@@ -268,6 +307,7 @@ static void eb_dma_error(CSEbusState *s, int n)
     e->count = 0;
     if (n == EB_PLAY) {
         e->tc_at = -1;
+        e->take_at = -1;
         timer_del(s->tc_timer);
     }
     eb_update_irq(s);
@@ -415,6 +455,7 @@ static void eb_engine_reset(CSEbusState *s, int n)
     e->count = 0;
     e->taken = 0;
     e->tc_at = -1;
+    e->take_at = -1;
     if (n == EB_PLAY) {
         timer_del(s->tc_timer);
         if (had) {
@@ -458,10 +499,16 @@ static uint64_t eb_dma_read(CSEbusState *s, int n, hwaddr addr)
 static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
 {
     EbdmaEngine *e = &s->eng[n];
+    bool was_running;
     int64_t now;
     bool feed;
 
     trace_cs4231_ebus_dma_write(n, addr, val);
+    if (n == EB_PLAY) {
+        /* a TC that is due, and what follows it, before the write */
+        eb_tc_timer(s);
+    }
+    was_running = s->codec.play_running;
     switch (addr) {
     case EB_CSR:
         if (val & EB_TC) {
@@ -512,6 +559,15 @@ static void eb_dma_write(CSEbusState *s, int n, hwaddr addr, uint32_t val)
          */
         if (feed && s->codec.voice && s->codec.play_running) {
             eb_play_feed(s, now);
+        } else if (addr == EB_ADDR && !was_running && s->codec.voice &&
+                   s->codec.play_running && e->tc_at < 0) {
+            /*
+             * Loaded after the codec ran dry: it plays from now on, and
+             * its TC comes when it has played, not a callback period on
+             * (above). It is taken at the next callback or by then.
+             */
+            e->take_at = cs4231_codec_play_resume(&s->codec, now, e->count);
+            trace_cs4231_ebus_resume(e->addr, e->count);
         }
         eb_play_irqs(s);
     } else {
@@ -610,6 +666,8 @@ static void eb_reset(DeviceState *d)
     memset(s->eng, 0, sizeof(s->eng));
     s->eng[EB_PLAY].tc_at = -1;
     s->eng[EB_CAP].tc_at = -1;
+    s->eng[EB_PLAY].take_at = -1;
+    s->eng[EB_CAP].take_at = -1;
     s->auxio = 0;
     timer_del(s->tc_timer);
     eb_play_update(s);
@@ -625,6 +683,8 @@ static int eb_post_load(void *opaque, int version_id)
         return -EINVAL;
     }
     cs4231_codec_post_load(&s->codec);
+    /* not migrated: a resumed buffer is taken at the next callback */
+    s->eng[EB_PLAY].take_at = -1;
     eb_play_update(s);
     eb_cap_update(s);
     eb_play_irqs(s);
@@ -694,6 +754,8 @@ static void cs4231_ebus_init(Object *obj)
     s->tc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, eb_tc_timer, s);
     s->eng[EB_PLAY].tc_at = -1;
     s->eng[EB_CAP].tc_at = -1;
+    s->eng[EB_PLAY].take_at = -1;
+    s->eng[EB_CAP].take_at = -1;
 }
 
 static void cs4231_ebus_finalize(Object *obj)

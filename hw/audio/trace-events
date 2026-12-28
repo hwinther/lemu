@@ -26,6 +26,7 @@ cs4231_ebus_dma_read(int n, uint64_t reg, uint32_t val) "engine %d reg 0x%"PRIx6
 cs4231_ebus_dma_write(int n, uint64_t reg, uint32_t val) "engine %d reg 0x%"PRIx64" <- 0x%08x"
 cs4231_ebus_load(int n, int next, uint32_t addr, uint32_t count) "engine %d next %d: 0x%08x, %u bytes"
 cs4231_ebus_tc(int n, uint32_t addr, uint32_t count) "engine %d TC, buffer end 0x%08x, %u left"
+cs4231_ebus_resume(uint32_t addr, uint32_t count) "playback resumes at 0x%08x, %u bytes"
 
 # es1370.c
 es1370_frame_address_rd(int ch, uint32_t addr) "ch=%d addr=0x%08x"

@@ -187,6 +187,7 @@ void cs4231_codec_play_run(CS4231Codec *c, bool run, int64_t now)
         c->play_start = MAX(now, c->play_end);
         c->play_end = c->play_start;
         c->play_units = 0;
+        c->play_resumed = false;
     } else if (!run && c->play_running) {
         cs4231_codec_play_stopped(c, now);
     }
@@ -291,8 +292,11 @@ uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now)
     uint64_t rate, due;
     int64_t ahead;
 
-    /* the codec starts when it asks for its first samples: now */
-    if (c->play_units == 0 && now > c->play_start) {
+    /*
+     * The codec starts when it asks for its first samples: now. A codec
+     * that resumed after running dry asked when the buffer was loaded.
+     */
+    if (c->play_units == 0 && !c->play_resumed && now > c->play_start) {
         c->play_start = now;
         c->play_end = now;
     }
@@ -301,6 +305,19 @@ uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now)
     ahead = now - c->play_start + NANOSECONDS_PER_SECOND / 20;
     due = ahead > 0 ? muldiv64(ahead, rate, NANOSECONDS_PER_SECOND) : 0;
     return due > c->play_units ? due - c->play_units : 0;
+}
+
+int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t now, uint32_t len)
+{
+    uint32_t unit_in, unit_out;
+
+    cs4231_codec_play_units(c, &unit_in, &unit_out);
+    c->play_start = MAX(now, c->play_end);
+    c->play_end = c->play_start;
+    c->play_units = 0;
+    c->play_resumed = true;
+    return c->play_start +
+        muldiv64(len / unit_in, NANOSECONDS_PER_SECOND, cs_play_rate(c));
 }
 
 uint32_t cs4231_codec_play_room(CS4231Codec *c)

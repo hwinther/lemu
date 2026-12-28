@@ -114,6 +114,7 @@ struct CS4231Codec {
     int play_channels;
     int play_freq;
     bool play_running;      /* since play_start, without a gap */
+    bool play_resumed;      /* play_start is fixed before the first take */
     int64_t play_start;     /* QEMU_CLOCK_VIRTUAL ns */
     uint64_t play_units;    /* taken since play_start */
     int64_t play_drain;     /* the voice stays on until then */
@@ -171,6 +172,12 @@ void cs4231_codec_capture_run(CS4231Codec *c, bool on);
 void cs4231_codec_play_run(CS4231Codec *c, bool run, int64_t now);
 /* Playback stopped: let the audiodev play what was taken ahead */
 void cs4231_codec_play_stopped(CS4231Codec *c, int64_t now);
+/*
+ * The DMA engine has a buffer for the codec that ran dry: it plays from
+ * now on, whenever the engine takes it. Returns when len guest bytes
+ * of it have been played.
+ */
+int64_t cs4231_codec_play_resume(CS4231Codec *c, int64_t now, uint32_t len);
 /* Units the DMA engine may take now: up to 50 ms ahead of the codec */
 uint64_t cs4231_codec_play_budget(CS4231Codec *c, int64_t now);
 /* Guest bytes and FIFO bytes per unit */
