@@ -58,6 +58,13 @@
  *   on an emulated CPU does after it once ran dry: the 350 TCs of 2 s
  *   come in 2 s. With a gap of the answer's time after each buffer, the
  *   stream played at 85% of its rate (298 TCs).
+ * - late-answer: as answer-rate, each TC answered 2.5 ms late: 0.5 ms
+ *   later than the driver's 2 ms, so a gap of 0.5 ms a buffer (315 TCs in
+ *   2 s with the test's 0.1 ms steps), not one of the whole answer (243).
+ *   Then TCs that the host runs
+ *   1 ms late, each answered 1.5 ms after: the buffer follows on from when
+ *   the TC was due, also when the engine took it at that late TC timer,
+ *   and its TC comes a buffer after the one before.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -882,6 +889,62 @@ static void test_answer_rate(void)
     g_assert_cmpint(abs(tcs - RATE_TCS), <=, 2);
 }
 
+#define LATE_ANSWER_NS      (25 * MS / 10)
+#define RATE_LEN_NS         5708333     /* 274 frames at 48 kHz */
+
+static void test_late_answer(void)
+{
+    QTestState *qts;
+    int64_t now, due, tc;
+    int tcs, most, least, i;
+
+    /*
+     * Each answer 0.5 ms later than the window (and up to two 0.1 ms
+     * steps more): a gap of 0.5-0.7 ms a buffer
+     */
+    most = (int64_t)RATE_MS * MS / (RATE_LEN_NS + LATE_ANSWER_NS - 2 * MS);
+    least = (int64_t)RATE_MS * MS /
+            (RATE_LEN_NS + LATE_ANSWER_NS + 2 * STEP_NS - 2 * MS);
+    tcs = answer_tcs("none,id=snd0,out.frequency=48000", LATE_ANSWER_NS);
+    g_test_message("2.5 ms answers: %d TCs, %d-%d", tcs, least, most);
+    g_assert_cmpint(tcs, >=, least);
+    g_assert_cmpint(tcs, <=, most);
+
+    /*
+     * No audio callback in the test's time (a 1 s period): the engine takes
+     * each buffer at its TC timer. The first plays from its load.
+     */
+    qts = setup("none,id=snd0,out.frequency=48000,timer-period=1000000");
+    eb_write(qts, PDMA, EB_CSR, EB_GO);
+    codec_write(qts, CODEC, CS_PFMT, RATE_PFMT_S16_48K);
+    codec_write(qts, CODEC, CS_ICONF, CS_PEN);
+    now = qtest_clock_step(qts, 1);
+    eb_load(qts, PDMA, BUF_RAM, RATE_LEN);
+    due = now + RATE_LEN_NS;
+    tc = wait_tc_at(qts, PDMA, 30);
+    g_assert_cmpint(tc - due, >=, 0);
+    g_assert_cmpint(tc - due, <=, STEP_NS);
+    handle(qts, PDMA, INO_PLAY);
+    eb_load(qts, PDMA, BUF_RAM + 0x800, RATE_LEN);
+    due += RATE_LEN_NS;
+    for (i = 0; i < 4; i++) {
+        /* the TC comes 1 ms late, the answer 1.5 ms after it */
+        late_tc(qts, tc, due, 1);
+        qtest_clock_step(qts, 15 * MS / 10);
+        handle(qts, PDMA, INO_PLAY);
+        eb_load(qts, PDMA, BUF_RAM + 0x800 * (i & 1), RATE_LEN);
+
+        /* it follows on from when that TC was due */
+        tc = wait_tc_at(qts, PDMA, 30);
+        g_assert_cmpint(tc - (due + RATE_LEN_NS), >=, 0);
+        g_assert_cmpint(tc - (due + RATE_LEN_NS), <=, STEP_NS);
+        handle(qts, PDMA, INO_PLAY);
+        eb_load(qts, PDMA, BUF_RAM + 0x800 * (~i & 1), RATE_LEN);
+        due += 2 * RATE_LEN_NS;
+    }
+    qtest_quit(qts);
+}
+
 int main(int argc, char **argv)
 {
     int ret;
@@ -896,6 +959,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4u-cs4231/mix", test_mix);
     qtest_add_func("sun4u-cs4231/openbios", test_openbios);
     qtest_add_func("sun4u-cs4231/answer-rate", test_answer_rate);
+    qtest_add_func("sun4u-cs4231/late-answer", test_late_answer);
     ret = g_test_run();
     if (obp_file) {
         unlink(obp_file);
