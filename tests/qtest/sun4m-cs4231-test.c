@@ -715,6 +715,151 @@ static void test_pmi_chain(void)
 }
 
 /*
+ * The drivers' interrupt handlers, as far as the playback goes: what each
+ * takes for a played buffer, and when it loads the next one. All read the
+ * CSR and write it back first.
+ *
+ * OpenBSD (sparc and sparc64) and FreeBSD: a PMI is a played buffer, and
+ * only then is the next one loaded. A PI is just cleared.
+ * NetBSD: a PI with PD, whatever PMI says, and one load.
+ * Linux 2.6 and later: a PI with PD and without PMI, and loads while PD.
+ */
+typedef enum { DRV_PMI, DRV_PI, DRV_PI_NO_PMI } PlayDriver;
+
+typedef struct {
+    int loaded, done, pi, both;
+} PlayCount;
+
+static void drv_load(QTestState *qts, PlayCount *c)
+{
+    if (c->loaded < CHAIN_BUFS) {
+        qtest_writel(qts, APC_PNVA, BUF_DVMA + (c->loaded & 1) * SHORT_LEN);
+        qtest_writel(qts, APC_PNC, SHORT_LEN);
+        c->loaded++;
+    }
+}
+
+static void drv_intr(QTestState *qts, PlayDriver drv, PlayCount *c)
+{
+    uint32_t csr = qtest_readl(qts, APC_CSR);
+
+    qtest_writel(qts, APC_CSR, (csr & (APC_PI | APC_PMI)) | APC_ENABLES);
+    c->pi += !!(csr & APC_PI);
+    c->both += (csr & (APC_PI | APC_PMI)) == (APC_PI | APC_PMI);
+    switch (drv) {
+    case DRV_PMI:
+        if (csr & APC_PMI) {
+            c->done++;
+            drv_load(qts, c);
+        }
+        break;
+    case DRV_PI:
+        if ((csr & APC_PI) && (csr & APC_PD)) {
+            c->done++;
+            drv_load(qts, c);
+        }
+        break;
+    case DRV_PI_NO_PMI:
+        if ((csr & APC_PI) && (csr & APC_PD) && !(csr & APC_PMI)) {
+            c->done++;
+            while (c->loaded < CHAIN_BUFS &&
+                   (qtest_readl(qts, APC_CSR) & APC_PD)) {
+                drv_load(qts, c);
+            }
+        }
+        break;
+    }
+}
+
+/*
+ * Play CHAIN_BUFS buffers of 5 ms. The interrupt is answered within 100 us,
+ * but once, in the middle, 12 ms late if late is set: the pipe has run
+ * empty by then. Returns the ms until 30 ms went by without an interrupt.
+ */
+static int64_t drv_play(PlayDriver drv, bool late, PlayCount *c)
+{
+    QTestState *qts;
+    uint8_t buf[2 * SHORT_LEN];
+    int64_t t, last = 0;
+
+    memset(c, 0, sizeof(*c));
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    drv_load(qts, c);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    for (t = 0; t - last < 300; t++) {
+        if (level_pending(qts, CS_LEVEL)) {
+            if (late && c->loaded == CHAIN_BUFS / 2) {
+                late = false;
+                qtest_clock_step(qts, 12 * 1000 * 1000);
+                t += 120;
+            }
+            drv_intr(qts, drv, c);
+            last = t;
+        }
+        if (!level_pending(qts, CS_LEVEL)) {
+            qtest_clock_step(qts, 100 * 1000);
+        }
+    }
+    qtest_quit(qts);
+    return last / 10;
+}
+
+/*
+ * Each driver must play all its buffers, count each once and not stop,
+ * also after a late answer. The APC raises more PIs than there are
+ * buffers when it runs empty between them: one with the PMI at a buffer's
+ * end and one when the codec starts the buffer loaded after it. Neither
+ * can be left out. Solaris 2.6 needs the first (end-pi). Without the
+ * second NetBSD counts a buffer too few, and Linux, which ignores a PI
+ * that comes with a PMI, never loads again.
+ */
+static void drv_check(PlayDriver drv, int done)
+{
+    PlayCount c;
+    int64_t ms;
+    int late;
+
+    for (late = 0; late < 2; late++) {
+        ms = drv_play(drv, late, &c);
+        g_test_message("%s: %d loaded, %d done, %d PI (%d with PMI), %"
+                       PRId64 " ms", late ? "late" : "in time",
+                       c.loaded, c.done, c.pi, c.both, ms);
+        g_assert_cmpint(c.loaded, ==, CHAIN_BUFS);
+        g_assert_cmpint(c.done, ==, done);
+        g_assert_cmpint(ms, >=, 95);
+        /* 12 ms late: the 5 ms still playing, 2 ms of the gap made up */
+        g_assert_cmpint(ms, <=, late ? 135 : 125);
+    }
+}
+
+static void test_driver_pmi(void)
+{
+    drv_check(DRV_PMI, CHAIN_BUFS);
+}
+
+/* the first buffer's start is a PI too, so one more than the buffers */
+static void test_driver_pi(void)
+{
+    drv_check(DRV_PI, CHAIN_BUFS + 1);
+}
+
+/* the same, less the end of the last buffer, which comes with the PMI */
+static void test_driver_pi_no_pmi(void)
+{
+    drv_check(DRV_PI_NO_PMI, CHAIN_BUFS);
+}
+
+/*
  * FreeBSD turns the DMA off to stop, then waits for the codec's underrun flag
  * and complains after half a second without it.
  */
@@ -2225,6 +2370,9 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/load-on-pd", test_load_on_pd);
     qtest_add_func("sun4m-cs4231/short-chain", test_short_chain);
     qtest_add_func("sun4m-cs4231/pmi-chain", test_pmi_chain);
+    qtest_add_func("sun4m-cs4231/driver-pmi", test_driver_pmi);
+    qtest_add_func("sun4m-cs4231/driver-pi", test_driver_pi);
+    qtest_add_func("sun4m-cs4231/driver-pi-no-pmi", test_driver_pi_no_pmi);
     qtest_add_func("sun4m-cs4231/underrun-go-off", test_underrun_go_off);
     qtest_add_func("sun4m-cs4231/migrate", test_migrate);
     qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
