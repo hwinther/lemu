@@ -888,6 +888,126 @@ static void test_underrun_go_off(void)
     qtest_quit(qts);
 }
 
+/*
+ * Linux's snd_cs4231_sbus_interrupt() whole, with the codec's flags: it
+ * does nothing, not even clear the APC, unless the codec's INT is set. It
+ * clears what it read from the CSR, acts on a PI with PD and without PMI,
+ * and at the end clears the flags in I24. An interrupt that the APC raises
+ * between the two must still be seen. Returns false if not handled.
+ */
+static bool linux_intr(QTestState *qts, PlayCount *c, int64_t in_handler)
+{
+    uint32_t csr;
+
+    if (!codec_int(qts)) {
+        return false;
+    }
+    csr = qtest_readl(qts, APC_CSR);
+    qtest_writel(qts, APC_CSR, (csr & (APC_PI | APC_PMI)) | APC_ENABLES);
+    if (in_handler) {
+        qtest_clock_step(qts, in_handler);
+    }
+    c->pi += !!(csr & APC_PI);
+    c->both += (csr & (APC_PI | APC_PMI)) == (APC_PI | APC_PMI);
+    if ((csr & APC_PI) && (csr & APC_PD) && !(csr & APC_PMI)) {
+        c->done++;
+        while (c->loaded < CHAIN_BUFS &&
+               (qtest_readl(qts, APC_CSR) & APC_PD)) {
+            drv_load(qts, c);
+        }
+    }
+    if (codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI) {
+        codec_write(qts, CS_IRQSTAT, 0);
+    }
+    return true;
+}
+
+/*
+ * CHAIN_BUFS buffers of 5 ms with that handler. From the middle on, nlate
+ * answers in a row come late: the first late_us[0] after its interrupt,
+ * the second late_us[1] and so on in turns; and if in_handler_us is set the
+ * handler itself is held up that long between the APC and the load. It
+ * must play all and not stop.
+ */
+static void linux_play(const char *name, int nlate, const int late_us[2],
+                       int in_handler_us)
+{
+    QTestState *qts;
+    uint8_t buf[2 * SHORT_LEN];
+    PlayCount c = { 0 };
+    int idle, n = 0, unhandled = 0, max_unhandled = 0;
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    drv_load(qts, &c);
+    codec_write(qts, CS_ICONF, CS_PEN);
+
+    /* until 100 ms went by without an interrupt that was handled */
+    for (idle = 0; idle < 1000; idle++) {
+        if (level_pending(qts, CS_LEVEL)) {
+            bool late = c.loaded >= CHAIN_BUFS / 2 && n < nlate;
+
+            if (late && late_us[n & 1]) {
+                qtest_clock_step(qts, late_us[n & 1] * 1000);
+            }
+            if (linux_intr(qts, &c, late ? in_handler_us * 1000 : 0)) {
+                n += late;
+                idle = 0;
+                unhandled = 0;
+            } else {
+                unhandled++;
+                max_unhandled = MAX(max_unhandled, unhandled);
+            }
+        }
+        qtest_clock_step(qts, 100 * 1000);
+    }
+    g_test_message("%s: %d loaded, %d done, %d PI (%d with PMI), not handled "
+                   "%d times in a row", name, c.loaded, c.done, c.pi, c.both,
+                   max_unhandled);
+    g_assert_cmpint(c.loaded, ==, CHAIN_BUFS);
+    /* the end of the last buffer comes with the PMI, and is not counted */
+    g_assert_cmpint(c.done, ==, CHAIN_BUFS);
+    g_assert_cmpint(max_unhandled, ==, 0);
+    qtest_quit(qts);
+}
+
+static void test_linux_in_time(void)
+{
+    linux_play("in time", 0, (int[2]) { 0, 0 }, 0);
+}
+
+static void test_linux_late(void)
+{
+    linux_play("one late", 1, (int[2]) { 12000, 0 }, 0);
+}
+
+static void test_linux_late_twice(void)
+{
+    linux_play("two late", 2, (int[2]) { 12000, 2000 }, 0);
+    linux_play("two later", 2, (int[2]) { 12000, 12000 }, 0);
+}
+
+static void test_linux_late_often(void)
+{
+    linux_play("late in turns", 1000, (int[2]) { 7000, 2000 }, 0);
+    linux_play("all late", 1000, (int[2]) { 12000, 12000 }, 0);
+}
+
+/* The host takes the CPU away in the middle of the handler */
+static void test_linux_late_inside(void)
+{
+    linux_play("late inside", 1000, (int[2]) { 0, 0 }, 7000);
+    linux_play("late and inside", 1000, (int[2]) { 7000, 2000 }, 2000);
+}
+
 static void migrate_to_file(QTestState *qts, const char *uri)
 {
     QDict *rsp;
@@ -933,6 +1053,79 @@ static void wait_running(QTestState *qts)
         g_usleep(10 * 1000);
     }
     g_error("destination not running 10 s after -incoming");
+}
+
+/*
+ * A buffer loaded while a PMI is pending: its PI waits until the driver has
+ * cleared the PMI, however long that takes, and also over a migration.
+ * Until then PD stays clear. I24 cleared with the PMI pending leaves the
+ * codec's INT set, or Linux would never look at the PMI; without one it
+ * clears INT.
+ */
+static void test_pi_after_pmi(void)
+{
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    QTestState *qts, *dst;
+    uint8_t buf[SHORT_LEN];
+    uint32_t csr;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.mig", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    qts = qtest_init("-machine SS-5,audiodev=snd0 "
+                     "-audiodev none,id=snd0");
+    qtest_writel(qts, IOPTE_TABLE, (BUF_RAM >> 4) | 0x2);
+    qtest_writel(qts, IOMMU_BASE + 4, IOPTE_TABLE >> 4);
+    qtest_writel(qts, IOMMU_BASE, 0x1);
+    memset(buf, ULAW_POS, sizeof(buf));
+    qtest_memwrite(qts, BUF_RAM, buf, sizeof(buf));
+    codec_write(qts, CS_PFMT, CS_PFMT_ULAW_8K);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, SHORT_LEN);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    codec_write(qts, CS_ICONF, CS_PEN);
+    wait_csr(qts, APC_PI, 100);
+
+    /* the PI answered 12 ms late: the PMI at once; then the next buffer */
+    qtest_clock_step(qts, 12 * 1000 * 1000);
+    qtest_writel(qts, APC_CSR, APC_PI | APC_ENABLES);
+    g_assert_true(qtest_readl(qts, APC_CSR) & APC_PMI);
+    qtest_writel(qts, APC_PNVA, BUF_DVMA);
+    qtest_writel(qts, APC_PNC, SHORT_LEN);
+    codec_write(qts, CS_IRQSTAT, 0);
+    g_assert_true(codec_int(qts));
+    g_assert_cmphex(codec_read(qts, CS_IRQSTAT) & CS_IRQ_PI, ==, CS_IRQ_PI);
+
+    /* no PI of the new buffer: PD would come with it */
+    qtest_clock_step(qts, 20 * 1000 * 1000);
+    csr = qtest_readl(qts, APC_CSR);
+    g_assert_cmphex(csr & (APC_PMI | APC_PD), ==, APC_PMI);
+    migrate_to_file(qts, uri);
+    qtest_quit(qts);
+
+    dst = qtest_initf("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0 "
+                      "-incoming %s", uri);
+    wait_running(dst);
+    csr = qtest_readl(dst, APC_CSR);
+    g_assert_cmphex(csr & (APC_PMI | APC_PD), ==, APC_PMI);
+    qtest_writel(dst, APC_CSR, APC_PI | APC_PMI | APC_ENABLES);
+    /* at once but for qtest, whose clock starts again on the other side */
+    wait_csr(dst, APC_PI, 100);
+    csr = qtest_readl(dst, APC_CSR);
+    g_assert_cmphex(csr & (APC_PI | APC_PMI | APC_PD), ==, APC_PI | APC_PD);
+    g_assert_true(level_pending(dst, CS_LEVEL));
+    g_assert_true(codec_int(dst));
+
+    /* DMA off: nothing pending any more, and I24 clears INT */
+    qtest_writel(dst, APC_CSR, APC_PI | APC_PMI);
+    codec_write(dst, CS_IRQSTAT, 0);
+    g_assert_false(codec_int(dst));
+    qtest_quit(dst);
+    unlink(path);
 }
 
 /*
@@ -2373,7 +2566,13 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/driver-pmi", test_driver_pmi);
     qtest_add_func("sun4m-cs4231/driver-pi", test_driver_pi);
     qtest_add_func("sun4m-cs4231/driver-pi-no-pmi", test_driver_pi_no_pmi);
+    qtest_add_func("sun4m-cs4231/linux-in-time", test_linux_in_time);
+    qtest_add_func("sun4m-cs4231/linux-late", test_linux_late);
+    qtest_add_func("sun4m-cs4231/linux-late-twice", test_linux_late_twice);
+    qtest_add_func("sun4m-cs4231/linux-late-often", test_linux_late_often);
+    qtest_add_func("sun4m-cs4231/linux-late-inside", test_linux_late_inside);
     qtest_add_func("sun4m-cs4231/underrun-go-off", test_underrun_go_off);
+    qtest_add_func("sun4m-cs4231/pi-after-pmi", test_pi_after_pmi);
     qtest_add_func("sun4m-cs4231/migrate", test_migrate);
     qtest_add_func("sun4m-cs4231/codec-int", test_codec_int);
     qtest_add_func("sun4m-cs4231/mid-stop", test_mid_stop);
