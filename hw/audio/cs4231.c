@@ -92,6 +92,14 @@
  * and a process in AUDIO_DRAIN (SimCity's audiomixer) sleeps for ever.
  * Taking a short buffer ahead would raise both at once.
  *
+ * And the other way round: the PI of a buffer waits until the driver has
+ * cleared the PMI before it. Linux ignores a PI that comes with a PMI, and
+ * loads nothing without one. When it answers a PI later than a buffer
+ * lasts, the PMI that waited comes in the middle of its interrupt handler,
+ * which then loads the next buffer; with that buffer's PI added to the
+ * PMI, the sound stopped for good. A busy host is enough for that with
+ * fbDOOM's buffers of 5.8 ms. PD stays clear until the PI comes.
+ *
  * A buffer that ends with no next one loaded raises PI with the PMI, in
  * one interrupt: the APC's PI marks the end of a buffer as well as the
  * move of the next one. Solaris 2.6's audiocs depends on it: when the
@@ -111,7 +119,9 @@
  * the interrupt without it; it clears the flags by writing I24, and a
  * write to the status register clears them all. SunOS and Solaris never
  * clear them, so they do not drive the interrupt line, which follows
- * the APC CSR only.
+ * the APC CSR only. Linux clears I24 at the end of its handler, after the
+ * CSR at its start: a playback interrupt raised between the two sets the
+ * flags again, or Linux would never take it and the line would stay up.
  *
  * A playback buffer the APC cannot read (no IOMMU mapping: an SBus error)
  * stops the playback DMA with EI, the error interrupt: the buffers are
@@ -308,6 +318,15 @@ static uint32_t cs_read_csr(CSState *s)
     return csr;
 }
 
+/* A playback interrupt that the driver has enabled and not cleared yet */
+static bool cs_play_irq_pending(CSState *s)
+{
+    uint32_t csr = s->regs[CS_CSR];
+
+    return (csr & APC_IE) && (((csr & APC_PI) && (csr & APC_PIE)) ||
+                              ((csr & APC_PMI) && (csr & APC_PMIE)));
+}
+
 static void cs_update_irq(CSState *s)
 {
     uint32_t csr = s->regs[CS_CSR];
@@ -327,11 +346,13 @@ static void cs_play_irqs(CSState *s)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t next = INT64_MAX;
     uint32_t csr = s->regs[CS_CSR];
-    bool pi_pending;
+    bool pi_pending, pmi_pending;
 
     /* paused: nothing moves on until the driver lets it go again */
     if (cs_play_go(s)) {
-        if (s->pi_at >= 0) {
+        /* a buffer's PI after the driver has taken the PMI before it */
+        pmi_pending = (csr & APC_PMI) && (csr & APC_IE) && (csr & APC_PMIE);
+        if (s->pi_at >= 0 && !pmi_pending) {
             if (now >= s->pi_at) {
                 s->regs[CS_CSR] |= APC_PI;
                 cs4231_codec_play_irq(&s->codec);
@@ -684,6 +705,12 @@ static void cs_reg_written(void *opaque, int reg, uint8_t old)
     case CS4231_MODE:
     case CS4231_CFMT:
         cs_cap_update(s);
+        break;
+    case CS4231_IRQSTAT:
+        if (cs_play_irq_pending(s)) {
+            /* raised since the driver read the CSR: Linux needs INT for it */
+            cs4231_codec_play_irq(&s->codec);
+        }
         break;
     }
 }
