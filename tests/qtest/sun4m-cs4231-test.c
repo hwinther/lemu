@@ -665,6 +665,8 @@ static void test_short_chain(void)
  * the one before, as OpenBSD's does. It comes a moment after the pipe ran
  * empty, and must follow without a gap: the codec asks for samples all the
  * time. Taken only at the next audio callback, each left some ms of nothing.
+ * The driver counts a buffer as played at its PMI and only clears a PI, so
+ * the PMIs are what must be one for each buffer.
  */
 static void test_pmi_chain(void)
 {
@@ -672,7 +674,7 @@ static void test_pmi_chain(void)
     uint8_t buf[SHORT_LEN];
     uint32_t csr;
     int64_t ms;
-    int loaded = 1, npi = 0;
+    int loaded = 1, npmi = 0;
 
     qts = qtest_init("-machine SS-5,audiodev=snd0 "
                      "-audiodev none,id=snd0");
@@ -692,10 +694,8 @@ static void test_pmi_chain(void)
     for (ms = 0; ms < 600; ms++) {
         csr = qtest_readl(qts, APC_CSR);
         qtest_writel(qts, APC_CSR, (csr & (APC_PI | APC_PMI)) | APC_ENABLES);
-        if (csr & APC_PI) {
-            npi++;
-        }
         if (csr & APC_PMI) {
+            npmi++;
             if (loaded == CHAIN_BUFS) {
                 break;
             }
@@ -708,7 +708,7 @@ static void test_pmi_chain(void)
         qtest_clock_step(qts, 1000 * 1000);
     }
     g_assert_cmpint(loaded, ==, CHAIN_BUFS);
-    g_assert_cmpint(npi, ==, CHAIN_BUFS);
+    g_assert_cmpint(npmi, ==, CHAIN_BUFS);
     g_assert_cmpint(ms, >=, 95);
     g_assert_cmpint(ms, <=, 125);
     qtest_quit(qts);
