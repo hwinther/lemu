@@ -7170,8 +7170,9 @@ static bool s64_bpr(uint32_t w, target_ulong pc, int rcond, int rs1,
         S64_RS1(w) != rs1) {
         return false;
     }
-    *t = pc + ((target_long)((sextract32(w, 20, 2) << 14) |
-                             extract32(w, 0, 14)) << 2);
+    /* d16hi:d16lo, signed (an unsigned | made a backward branch forward) */
+    *t = pc + ((target_long)(sextract32(w, 20, 2) * (1 << 14) +
+                             (int32_t)extract32(w, 0, 14)) << 2);
     return true;
 }
 
@@ -7979,6 +7980,181 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
     }
 }
 
+#define S64_ADD_O7_M28  0x9e03ffe4      /* add %o7, -28, %o7 */
+#define S64_ADD_G6_8_O1 0x9201a008      /* add %g6, 8, %o1 (&ti->flags) */
+
+/* andcc %r, 8, %g0 (btst 8, %r): TIF_NEED_RESCHED */
+static bool s64_btst8(uint32_t w, int r)
+{
+    return w == (0x80882008 | r << 14);
+}
+
+/* and %r, 8, %r */
+static bool s64_and8(uint32_t w, int r)
+{
+    return w == (0x80082008 | r << 25 | r << 14);
+}
+
+/*
+ * Linux 2.6.18 (Debian 4.0, gcc 4.1) cpu_idle() at w[0], sparc64_yield()
+ * inlined; on sun4u it waits for need_resched without calling anything:
+ *
+ *  top:  ldx   [%g6 + 8], %r          <- here: current_thread_info()->flags
+ *        btst  8, %r                  TIF_NEED_RESCHED
+ *        be    %xcc, yield
+ *         ...
+ *        (call schedule ...)
+ * yield: ld    [%a + %lo(tlb_type)], %t
+ *        cmp   %t, 3                  hypervisor
+ *        bne   %icc, top
+ *         mov  14, %o0                TIF_POLLING_NRFLAG
+ *        call  clear_bit              (sun4v)
+ *         add  %g6, 8, %o1
+ */
+static bool s64_spin_linux2618(const uint32_t *w, int n, target_ulong pc)
+{
+    target_ulong y, t;
+    int r = S64_RD(w[0]), a, b, x, i;
+    int32_t off;
+
+    if (S64_RS1(w[0]) != 6 || sextract32(w[0], 0, 13) != 8 || r == 0 ||
+        r == 6 || !s64_btst8(w[1], r) || !s64_bcc(w[2], pc + 8, S64_BE, &y) ||
+        y <= pc + 12) {
+        return false;
+    }
+    i = (y - pc) / 4;
+    if (i + 6 > n || !s64_lduw(w[i], &a, &off, &x) || !s64_cmp3(w[i + 1], &b) ||
+        b != x || !s64_bcc(w[i + 2], y + 8, S64_BNE, &t) || t != pc ||
+        w[i + 3] != S64_MOV14_O0 || !s64_call(w[i + 4], y + 16, &t) ||
+        w[i + 5] != S64_ADD_G6_8_O1) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Linux 2.6.27 (Ubuntu 9.04 CD, gcc 4.3) cpu_idle(), with tlb_type loaded
+ * before the loop and the flags' address in a register:
+ *
+ *        add   %g6, 8, %f                 (w[-1])
+ *  top:  ldx   [%f], %r                   <- here
+ *        and   %r, 8, %r                  TIF_NEED_RESCHED
+ *        brnz  %r, out
+ *         cmp  %t, 3                      hypervisor
+ *        bne   %icc, top
+ *         nop
+ *        call  clear_bit                  (sun4v)
+ *         mov  14, %o0
+ */
+static bool s64_spin_linux2628(const uint32_t *w, uint32_t prev,
+                               target_ulong pc)
+{
+    target_ulong t;
+    int f = S64_RS1(w[0]), r = S64_RD(w[0]), b;
+
+    if (f == 6 || f == 0 || r == 0 || r == f ||
+        prev != (0x8001a008 | (uint32_t)f << 25) ||
+        !s64_and8(w[1], r) || !s64_bpr(w[2], pc + 8, S64_RNZ, r, &t) ||
+        t <= pc + 20 || !s64_cmp3(w[3], &b) || b == r || b == f ||
+        !s64_bcc(w[4], pc + 16, S64_BNE, &t) || t != pc ||
+        w[5] != S64_NOP || !s64_call(w[6], pc + 24, &t) ||
+        w[7] != S64_MOV14_O0) {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Linux 2.4's cpu_idle() on one CPU (Aurora 1.0's 2.4.20, Debian 3.1's
+ * 2.4.27) waits for need_resched without calling anything, as gcc lays it
+ * out:
+ *
+ *  wait:  ldx   [%g6 + off], %r       <- here: current->need_resched
+ *         brz   %r, wait
+ *          nop
+ *         call  schedule
+ *          nop
+ *         call  check_pgt_cache
+ *          add  %o7, -28, %o7         (returns to wait; 2.4.20)
+ *
+ * or, in 2.4.27, the call's delay slot a nop and then "b top", a test of
+ * need_resched before the wait. The word is a long.
+ */
+static bool s64_spin_linux24(const uint32_t *w, target_ulong pc)
+{
+    target_ulong t;
+    int r = S64_RD(w[0]);
+
+    return S64_RS1(w[0]) == 6 && extract32(w[0], 13, 1) && r != 0 && r != 6 &&
+           s64_bpr(w[1], pc + 4, 1, r, &t) && t == pc &&            /* brz */
+           w[2] == S64_NOP && s64_call(w[3], pc + 12, &t) &&
+           w[4] == S64_NOP && s64_call(w[5], pc + 20, &t) &&
+           (w[6] == S64_ADD_O7_M28 ||
+            (w[6] == S64_NOP && s64_bcc(w[7], pc + 28, S64_BA, &t) &&
+             t < pc && t >= pc - 16));
+}
+
+#define S64_SPIN_WORDS  24
+
+/*
+ * At an ldx, if it is the load in the wait loop of Linux 2.4, 2.6.18 or
+ * 2.6.27 on one CPU, let a helper halt the CPU there. These loops only
+ * read the word, at %pil 0 with interrupts enabled, so halting them until
+ * the next interrupt when there is no work changes nothing but the time
+ * the host spends in them: on one CPU only an interrupt handler can make
+ * work. 2.4's word is need_resched (helper_sparc64_idle()), 2.6's
+ * TIF_NEED_RESCHED in current_thread_info()->flags
+ * (helper_sparc64_idle_linux() at %pil 0, as for 3.2).
+ */
+static void gen_sparc64_idle_spin(DisasContext *dc, CPUSPARCState *env,
+                                  uint32_t insn)
+{
+    uint32_t w[S64_SPIN_WORDS], prev = 0;
+    const char *kernel;
+    int32_t off = 0;
+    int n;
+    TCGv addr;
+
+    if (dc->npc != dc->pc + 4 || tb_page_addr0(dc->base.tb) == -1) {
+        return;
+    }
+    w[0] = insn;
+    for (n = 1; n < ARRAY_SIZE(w) &&
+                translator_is_same_page(&dc->base, dc->pc + 4 * n); n++) {
+        w[n] = translator_ldl_end(env, &dc->base, dc->pc + 4 * n, MO_BE);
+    }
+    if (n < 8) {
+        return;
+    }
+    if (translator_is_same_page(&dc->base, dc->pc - 4)) {
+        prev = translator_ldl_end(env, &dc->base, dc->pc - 4, MO_BE);
+    }
+    if (s64_spin_linux24(w, dc->pc)) {
+        kernel = "Linux 2.4";
+        off = sextract32(insn, 0, 13);
+    } else if (s64_spin_linux2618(w, n, dc->pc)) {
+        kernel = "Linux 2.6.18";
+    } else if (s64_spin_linux2628(w, prev, dc->pc)) {
+        kernel = "Linux 2.6.27";
+    } else {
+        return;
+    }
+    trace_sparc64_idle_match(kernel, dc->pc, 6, off ? off : 8, -1);
+
+    /* The helper reads the clock */
+    translator_io_start(&dc->base);
+    addr = tcg_temp_new();
+    if (off) {
+        tcg_gen_addi_tl(addr, gen_load_gpr(dc, 6), off);
+        gen_helper_sparc64_idle(tcg_env, tcg_constant_tl(dc->pc), addr,
+                                tcg_constant_tl(0), tcg_constant_tl(0),
+                                tcg_constant_tl(SPARC64_IDLE_WORD64));
+    } else {
+        tcg_gen_addi_tl(addr, gen_load_gpr(dc, 6), 8);
+        gen_helper_sparc64_idle_linux(tcg_env, tcg_constant_tl(dc->pc), addr,
+                                      tcg_constant_tl(0));
+    }
+}
 #endif
 
 static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
@@ -8019,6 +8195,13 @@ static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
         (extract32(insn, 30, 2) == 1 || (insn & 0xfff83fff) == 0x9fc00000 ||
          (insn & 0xfff83fff) == 0x9fc02000)) {
         gen_sparc64_idle(dc, cpu_env(cs), insn);
+    }
+    /* ldx [%g6 + simm13], %rd, or ldx [%rs1] (Linux's idle waits) */
+    if (dc->idle_halt &&
+        ((insn & 0xc1ffe000) == 0xc059a000 ||
+         (insn & 0xc1f83fff) == 0xc0582000 ||
+         (insn & 0xc1f83fff) == 0xc0580000)) {
+        gen_sparc64_idle_spin(dc, cpu_env(cs), insn);
     }
 #endif
 

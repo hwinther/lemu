@@ -82,6 +82,27 @@
  *   Solaris 2.5.1 and 2.6 (32-bit kernels) lay idle() out as 7 and 8 do,
  *   2.5.1 with the ncpus test after the call; the word is the same.
  *
+ *   Linux 2.4 cpu_idle(), with one CPU (Aurora 1.0's 2.4.20, Debian
+ *   3.1's 2.4.27), calls nothing while it waits:
+ *       while (!current->need_resched)
+ *           barrier();                        <- here, at the load
+ *       schedule();
+ *       check_pgt_cache();
+ *     The word is need_resched, a long in the task structure at %g6; the
+ *     loop runs at %pil 0 with interrupts enabled, as the BSDs' do.
+ *
+ *   Linux 2.6.18 (Debian 4.0) and 2.6.27 (Ubuntu 9.04 CD) cpu_idle() with
+ *   sparc64_yield() inlined, which on sun4u calls nothing either:
+ *       while (!need_resched()) {
+ *           if (tlb_type == spitfire) {       <- here, at the load
+ *               barrier();
+ *               continue;
+ *           }
+ *           ... sun4v_cpu_yield() ...
+ *       }
+ *     The word is need_resched()'s, as in later kernels; the halt is
+ *     helper_sparc64_idle_linux()'s at %pil 0, as in 3.2.
+ *
  *   Linux arch_cpu_idle(), which the generic idle loop calls with
  *   interrupts disabled (%pil 14) once it has found need_resched() clear:
  *       if (tlb_type != hypervisor)
@@ -214,7 +235,9 @@ static bool sparc64_idle_read(CPUSPARCState *env, target_ulong addr,
  * there is work. Halt until the next interrupt when there is none, and go
  * on at the call then. kernel: SPARC64_IDLE_TL1 when the kernel runs its
  * idle loop at TL 1 rather than 0, SPARC64_IDLE_NO_POLL when the loop has
- * polled for work itself before the call (FreeBSD both).
+ * polled for work itself before the call (FreeBSD both),
+ * SPARC64_IDLE_WORD64 when the word is 8 bytes (Linux 2.4's need_resched;
+ * pc is then the load in its wait loop rather than a call).
  */
 void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
                           target_ulong addr, target_ulong indirect,
@@ -239,7 +262,8 @@ void HELPER(sparc64_idle)(CPUSPARCState *env, target_ulong pc,
         }
         addr = val + off;
     }
-    if (!sparc64_idle_read(env, addr, 4, &val) || val) {
+    if (!sparc64_idle_read(env, addr, kernel & SPARC64_IDLE_WORD64 ? 8 : 4,
+                           &val) || val) {
         return;
     }
     if (kernel & SPARC64_IDLE_NO_POLL) {

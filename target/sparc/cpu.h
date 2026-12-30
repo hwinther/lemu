@@ -765,6 +765,7 @@ struct CPUArchState {
 /* What helper_sparc64_idle() is told about the kernel (sparc64_idle.c) */
 #define SPARC64_IDLE_TL1        1   /* it runs its idle loop at TL 1 */
 #define SPARC64_IDLE_NO_POLL    2   /* its loop has polled before the call */
+#define SPARC64_IDLE_WORD64     4   /* the word is a long (Linux 2.4) */
     uint32_t softint;
 #define SOFTINT_TIMER   1
 #define SOFTINT_STIMER  (1 << 16)
