@@ -83,17 +83,27 @@
  * buffer, which then holds the input back), one that is short gives
  * silence for the rest. The input path's latency is therefore what the
  * backend's input lags behind its output, bounded by that buffer; the
- * ring never holds more than 50 ms (more would be dropped). While capture
- * runs the ADC's frames go into a second ring that the capture clock
- * takes them from, each frame in its place on the mixer's timeline, so
- * capture neither drifts from playback nor loses frames to a late tick;
- * it records silence only for frames the mixer skipped, or when the mixer
- * has made nothing for a second (it stopped). The mixer runs as fast as
- * the backend takes its output, so recording the mixed output lags what
- * is played by the backend's output buffer plus a capture tick. When the
- * mixer starts, the ADC's first mixed-source sample
- * is silence (the frame before it ran). Under qtest everything runs on
- * the virtual clock and is deterministic.
+ * ring never holds more than 50 ms (more would be dropped).
+ *
+ * Capture of the codec's inputs doesn't pass through the mixer, as on the
+ * chip, and doesn't depend on its clock: the capture clock reads the
+ * input voice as it does without the mixer, a tick's worth a tick, and
+ * what it read is what the mixer has of the input. The mixer's frames
+ * follow the time, which the input falls behind when ticks come late (see
+ * above): that leaves gaps in what the mixer plays of the input, not in
+ * the recording.
+ *
+ * While capture records the mixed output the ADC's frames go into a
+ * second ring that the capture clock takes them from, each one once and in
+ * order, so capture neither drifts from playback nor loses frames to a
+ * late tick, and what the mixer skips when the backend holds it back for
+ * long leaves no gap; it records silence only when the mixer has made
+ * nothing for a second (it stopped). The mixer runs as fast as the backend
+ * takes its output, so recording the mixed output lags what is played by
+ * the backend's output buffer plus a capture tick. When the mixer starts,
+ * the ADC's first mixed-source sample is silence (the frame before it
+ * ran). Under qtest everything runs on the virtual clock and is
+ * deterministic.
  *
  * The codec's own interrupt flags, INT in the status register and PI or
  * CI in I24, are set by the DMA engine with its interrupts, not by the
@@ -780,6 +790,20 @@ static void cs_in_fill(CS4231Codec *c, uint64_t want)
     }
 }
 
+/* The capture clock read n stereo frames: the mixer's input has them too */
+static void cs_in_put(CS4231Codec *c, const int16_t *in, uint32_t n)
+{
+    if (c->in_len + n > CS4231_MIX_RING) {
+        uint32_t drop = c->in_len + n - CS4231_MIX_RING;
+
+        trace_cs4231_mix_input_drop(drop);
+        c->in_len -= drop;
+        memmove(c->in_ring, c->in_ring + 2 * drop, c->in_len * 4);
+    }
+    memcpy(c->in_ring + 2 * c->in_len, in, n * 4);
+    c->in_len += n;
+}
+
 /* The input's next n frames, then silence for what it doesn't have */
 static void cs_in_take(CS4231Codec *c, int16_t *in, uint32_t n)
 {
@@ -807,19 +831,13 @@ static void cs_in_trim(CS4231Codec *c)
 static void cs_adc_drop(CS4231Codec *c, uint32_t n)
 {
     c->adc_len -= n;
-    c->adc_idx += n;
     memmove(c->adc_ring, c->adc_ring + 2 * n, c->adc_len * 4);
 }
 
-/*
- * The ADC's frames for the capture clock, the first of them the mixer's
- * frame mix_frames; the oldest go when the ring is full
- */
+/* The ADC's frames for the capture clock; the oldest go when it is full */
 static void cs_adc_put(CS4231Codec *c, const int16_t *adc, uint32_t n)
 {
-    if (!c->adc_len) {
-        c->adc_idx = c->mix_frames;
-    }
+    c->adc_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     if (c->adc_len + n > CS4231_MIX_RING) {
         cs_adc_drop(c, c->adc_len + n - CS4231_MIX_RING);
     }
@@ -858,7 +876,9 @@ static void cs_mix_out(CS4231Codec *c, uint32_t room, int64_t now)
         c->mix_frames += due - n;
     }
     cs_mix_settings(c, &m);
-    cs_in_fill(c, n);
+    if (!c->cap_running || c->cap_mixed) {
+        cs_in_fill(c, n);
+    }
     while (n) {
         uint32_t k = MIN(n, CS4231_MIX_CHUNK);
         int64_t at = c->mix_start + muldiv64(c->mix_frames,
@@ -869,7 +889,7 @@ static void cs_mix_out(CS4231Codec *c, uint32_t room, int64_t now)
         cs_mix_dac(c, dac, k, at, now);
         cs_in_take(c, in, k);
         cs_mix_frames(c, &m, dac, in, out, adc, k);
-        if (c->cap_running) {
+        if (c->cap_running && c->cap_mixed) {
             cs_adc_put(c, adc, k);
         }
         c->mix_frames += k;
@@ -893,17 +913,28 @@ static void cs_mix_restart(CS4231Codec *c)
     c->in_len = 0;
     c->adc_len = 0;
     c->pend_len = 0;
-    c->cap_idx = 0;
 }
 
-/* The mixer's frames due by now */
-static uint64_t cs_mix_now(CS4231Codec *c)
+/* The ADC of either channel takes the mixer's output */
+static bool cs_adc_mixed(CS4231Codec *c)
 {
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    return CS_ADC_SRC(c->dregs[CS4231_LADC]) == CS_ADC_MIX ||
+           CS_ADC_SRC(c->dregs[CS4231_RADC]) == CS_ADC_MIX;
+}
 
-    return now > c->mix_start ?
-           muldiv64(now - c->mix_start, c->play_freq,
-                    NANOSECONDS_PER_SECOND) : 0;
+/*
+ * Capture takes the frames the mixer makes from now on while it records
+ * the mixed output, and else reads the input voice
+ */
+static void cs_cap_source(CS4231Codec *c)
+{
+    bool mixed = c->mix && c->cap_running && cs_adc_mixed(c);
+
+    if (mixed != c->cap_mixed) {
+        c->cap_mixed = mixed;
+        c->adc_len = 0;
+        c->adc_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    }
 }
 
 /* The codec mixes its output itself while one of the paths is in use */
@@ -917,9 +948,7 @@ static bool cs_mix_wanted(CS4231Codec *c)
     return (d[CS4231_LOOPBACK] & CS_LBE) ||
            !(d[CS4231_LAUX1] & d[CS4231_RAUX1] & CS_IN_MUTE) ||
            !(d[CS4231_LLINE] & d[CS4231_RLINE] & CS_IN_MUTE) ||
-           (c->cap_running &&
-            (CS_ADC_SRC(d[CS4231_LADC]) == CS_ADC_MIX ||
-             CS_ADC_SRC(d[CS4231_RADC]) == CS_ADC_MIX));
+           (c->cap_running && cs_adc_mixed(c));
 }
 
 /*
@@ -963,11 +992,13 @@ static void cs_mix_update(CS4231Codec *c)
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     if (want == c->mix) {
+        cs_cap_source(c);
         return;
     }
     trace_cs4231_mix(want);
     c->mix = want;
     cs_mix_restart(c);
+    cs_cap_source(c);
     /* reopen the voice: stereo while mixing, else the DAC's channels */
     cs_play_setup(c);
     cs_in_update(c);
@@ -979,56 +1010,38 @@ static void cs_mix_update(CS4231Codec *c)
 }
 
 /*
- * Capture while the codec mixes: the ADC's frames from the mixer's frame
- * cap_idx up to the frame due now, as far as the mixer has made them.
- * Each frame keeps its place on the mixer's timeline: what the ring lacks
- * at the start (the mixer skipped it) records silence, and what capture
- * has already passed is dropped. Capture follows the mixer however far
- * the backend's buffer holds it back; only when the mixer has made
- * nothing for a second (it stopped) does capture record silence for
- * what is older; see the top.
+ * Capture of the mixed output: the frames the mixer has made since the
+ * last tick, all of them, whatever time they are for. A mixer that the
+ * backend holds back leaves no gap in the recording; only when it has
+ * made nothing for a second (it stopped) does capture record silence, a
+ * tick's worth a tick.
  */
-static void cs_cap_record_mix(CS4231Codec *c, int fmt, int channels)
+static void cs_cap_record_mix(CS4231Codec *c, uint32_t due, int fmt,
+                              int channels)
 {
-    uint32_t max = CS4231_CAP_BLOCK / (2 * channels);
-    uint64_t due = cs_mix_now(c), owed, lead = 0, got = 0, total, done;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t got = c->adc_len, total = got, done, i;
     int16_t pcm[512];
 
-    owed = due > c->cap_idx ? due - c->cap_idx : 0;
-    if (c->adc_len && c->adc_idx < c->cap_idx) {
-        cs_adc_drop(c, MIN(c->cap_idx - c->adc_idx, c->adc_len));
+    if (!got && now - c->adc_at > NANOSECONDS_PER_SECOND) {
+        total = due;
     }
-    if (c->adc_len) {
-        /* silence where the mixer skipped frames, then the ring's */
-        lead = MIN(c->adc_idx - c->cap_idx, owed);
-        got = MIN(c->adc_len, owed - lead);
-        total = lead + got;
-    } else {
-        /* the mixer has stopped: silence for what is a second old */
-        total = owed > c->play_freq ? owed - c->play_freq : 0;
-        lead = total;
-    }
-    total = MIN(total, max);
+    total = MIN(total, CS4231_CAP_BLOCK / (2 * channels));
     if (fmt == CS4231_FMT_ADPCM) {
         /* whole bytes: an odd frame waits for the next tick */
-        total &= ~1ULL;
+        total &= ~1U;
     }
-    lead = MIN(lead, total);
-    got = total - lead;
-    if (lead) {
-        trace_cs4231_capture_silence(got, lead);
+    got = MIN(got, total);
+    if (total > got) {
+        trace_cs4231_capture_silence(got, total - got);
     }
     for (done = 0; done < total;) {
-        uint32_t frames = MIN(total - done, ARRAY_SIZE(pcm) / 2), i;
+        uint32_t frames = MIN(total - done, ARRAY_SIZE(pcm) / 2);
 
         for (i = 0; i < frames; i++) {
-            uint64_t f = done + i;
-            int16_t l = 0, r = 0;
+            const int16_t *adc = c->adc_ring + 2 * (done + i);
+            int16_t l = got ? adc[0] : 0, r = got ? adc[1] : 0;
 
-            if (f >= lead) {
-                l = c->adc_ring[2 * (f - lead)];
-                r = c->adc_ring[2 * (f - lead) + 1];
-            }
             /* mono records the left ADC */
             if (channels == 2) {
                 pcm[2 * i] = l;
@@ -1043,11 +1056,12 @@ static void cs_cap_record_mix(CS4231Codec *c, int fmt, int channels)
         done += frames;
     }
     cs_adc_drop(c, got);
-    c->cap_idx += total;
 }
 
-/* The capture clock: record what is due, from the input voice or silence */
-/* The input voice's samples for one tick, encoded into cap_block */
+/*
+ * The capture clock: the samples of one tick, encoded into cap_block, from
+ * the input voice (silence for what it lacks) or the mixer
+ */
 static void cs_cap_record(CS4231Codec *c)
 {
     int16_t pcm[512];
@@ -1060,14 +1074,16 @@ static void cs_cap_record(CS4231Codec *c)
                    NANOSECONDS_PER_SECOND) - c->cap_frames;
     c->cap_len = 0;
     c->cap_done = 0;
-    if (c->mix) {
+    if (c->cap_mixed) {
         c->cap_frames += due;
-        cs_cap_record_mix(c, fmt, channels);
+        cs_cap_record_mix(c, due, fmt, channels);
         return;
     }
     while (due) {
-        uint32_t frames = MIN(due, ARRAY_SIZE(pcm) / channels);
-        uint32_t frame = channels * 2, got = 0;
+        /* the mixer's input voice is stereo */
+        int vch = c->mix ? 2 : channels;
+        uint32_t frames = MIN(due, ARRAY_SIZE(pcm) / vch);
+        uint32_t frame = vch * 2, got = 0, i;
 
         if (fmt == CS4231_FMT_ADPCM) {
             /* whole bytes: an odd frame waits for the next tick */
@@ -1090,8 +1106,17 @@ static void cs_cap_record(CS4231Codec *c)
             trace_cs4231_capture_silence(got, frames - got);
             memset((uint8_t *)pcm + got * frame, 0, (frames - got) * frame);
         }
+        if (c->mix) {
+            cs_in_put(c, pcm, got);
+        }
+        if (channels < vch) {
+            /* mono records the left ADC */
+            for (i = 0; i < frames; i++) {
+                pcm[i] = pcm[2 * i];
+            }
+        }
         cs_in_gain(c, channels, pcm, frames);
-        assert(c->cap_len + frames * frame <= CS4231_CAP_BLOCK);
+        assert(c->cap_len + frames * channels * 2 <= CS4231_CAP_BLOCK);
         c->cap_frames += frames;
         due -= frames;
         c->cap_len += cs_cap_encode(fmt, channels, pcm,
@@ -1181,7 +1206,7 @@ void cs4231_codec_capture_run(CS4231Codec *c, bool on)
         c->cap_len = 0;
         c->cap_done = 0;
         c->adc_len = 0;
-        c->cap_idx = c->mix ? cs_mix_now(c) : 0;
+        c->adc_at = now;
         timer_mod(c->cap_timer, now + CS4231_CAP_TICK_NS);
     }
     c->in_cfg = cfg;
@@ -1321,6 +1346,7 @@ void cs4231_codec_post_load(CS4231Codec *c)
     c->play_running = false;
     c->play_drain = 0;
     c->cap_running = false;
+    c->cap_mixed = false;
     c->mix = false;
     /* it compares the layout with the defaults here and would empty it */
     cs_play_setup(c);

@@ -134,7 +134,7 @@ struct CS4231Codec {
     int cap_step;           /* of the tick's CS4231_CAP_STEPS */
     uint32_t cap_len;       /* bytes recorded in this tick */
     uint32_t cap_done;      /* of them given to the DMA engine */
-    uint64_t cap_idx;       /* mixing: the mixer's frame capture is at */
+    bool cap_mixed;         /* it records the mixer's output */
     uint8_t cap_block[CS4231_CAP_BLOCK];
     QEMUTimer *cap_timer;   /* the capture clock */
     uint32_t in_vcfg;       /* the voice_in's channels and rate */
@@ -145,7 +145,7 @@ struct CS4231Codec {
     int16_t mix_prev[2];    /* the last mixed frame: the ADC's loopback */
     uint32_t in_len;        /* frames in in_ring */
     uint32_t adc_len;       /* frames in adc_ring */
-    uint64_t adc_idx;       /* the mixer's frame adc_ring starts with */
+    int64_t adc_at;         /* QEMU_CLOCK_VIRTUAL ns of the last put there */
     uint32_t pend_len;      /* frames in pend */
     int16_t in_ring[CS4231_MIX_RING * 2];   /* the audiodev's input */
     int16_t adc_ring[CS4231_MIX_RING * 2];  /* the ADC's, for capture */
