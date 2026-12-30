@@ -22,6 +22,14 @@
  * level 0, as the BSDs do: the CPU must halt there, not at level 14 or
  * 15, not with need_resched() set or interrupts disabled.
  *
+ * Solaris 2.6 and 2.5.1 (32-bit kernels) load the idle_cpu pointer with ld:
+ * the function it points to is copied to RAM below 4 GB. Linux 2.4's
+ * cpu_idle() (Aurora 1.0's 2.4.20, Debian 3.1's 2.4.27), 2.6.18's
+ * (Debian 4.0) and 2.6.27's (Ubuntu 9.04 CD) wait for need_resched in a loop
+ * that calls nothing, so the trace of the halts (sparc64_idle) says
+ * whether QEMU halted there; with need_resched set the loop calls
+ * schedule(), which counts. 2.6 halts at level 0 only, as 3.2 does.
+ *
  * A tick that fires between QEMU's last check for a pending interrupt and
  * the halt must not be slept through: QEMU writes the trace of the halt
  * (sparc64_idle) between the two, to a FIFO the test has filled, so the
@@ -51,7 +59,15 @@
 #define RAM_IDLE_CPU    0x848ULL
 #define RAM_TI          0x860ULL        /* Linux's thread_info: %g6 */
 #define RAM_TI_FLAGS    0x868ULL        /* its flags, TIF_NEED_RESCHED 8 */
-#define RAM_TLB_TYPE    0x870ULL        /* Linux's tlb_type: 1, spitfire */
+/* Linux's tlb_type (1, spitfire) and Solaris 2.5.1's ncpus */
+#define RAM_TLB_TYPE    0x870ULL
+#define RAM_IDLE_CPU32  0x878ULL        /* Solaris 2.x: idle_cpu, 32 bits */
+#define RAM_NEED_RESCHED 0x880ULL       /* Linux 2.4: %g6 + 0x20, a long */
+/*
+ * FUNC's three words, copied. On a page of their own: a store to a page
+ * that holds code is slow, and FUNC stores to RAM_ROUNDS each round.
+ */
+#define RAM_FUNC32      0x2000ULL
 #define UNMAPPED        0x4000ULL       /* with the D-MMU on: no mapping */
 
 /* PROM: reset at + 0x20, code at + 0x400, trap table at + 0x8000 */
@@ -65,7 +81,8 @@
 
 #define NOP             0x01000000
 
-enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, FREEBSD, LINUX32, LINUX73,
+enum { NETBSD, OPENBSD, SOLARIS, TRIBBLIX, SOLARIS7, SOLARIS26, SOLARIS251,
+       FREEBSD, LINUX24, LINUX2427, LINUX2618, LINUX2628, LINUX32, LINUX73,
        LINUX61, LINUX70 };
 
 #define IS_LINUX(k)     ((k) >= LINUX73)
@@ -106,6 +123,24 @@ static uint32_t brnz_o0_to(int from, int to)
     int d = to - from;
 
     return (5 << 25) | (3 << 22) | (8 << 14) |
+           (((d >> 14) & 3) << 20) | (d & 0x3fff);
+}
+
+/* brz %o0 */
+static uint32_t brz_o0_to(int from, int to)
+{
+    int d = to - from;
+
+    return (1 << 25) | (3 << 22) | (8 << 14) |
+           (((d >> 14) & 3) << 20) | (d & 0x3fff);
+}
+
+/* brnz %g1 */
+static uint32_t brnz_g1_to(int from, int to)
+{
+    int d = to - from;
+
+    return (5 << 25) | (3 << 22) | (1 << 14) |
            (((d >> 14) & 3) << 20) | (d & 0x3fff);
 }
 
@@ -376,6 +411,117 @@ static int write_loop(uint32_t *p, int k, uint32_t pil)
         p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
         p[n++] = NOP;
         break;
+    case SOLARIS26:
+        /*
+         * Solaris 2.6 idle(), as 7 and 8 with ld for idle_cpu: the pointer
+         * at RAM_IDLE_CPU32 to FUNC's copy at RAM_FUNC32
+         */
+        p[n++] = 0xc8052024;            /* top: ld [%l4 + 0x24], %g4 */
+        p[n++] = 0x80a12000;            /* cmp %g4, 0 */
+        p[n] = bcc_to(BE, LOOP + n, LOOP + 8); n++;
+        p[n++] = 0x21000002;            /*  sethi %hi(0x800), %l0 */
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* swtch */
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = 0x11000002;            /*  sethi %hi(0x800), %o0 */
+        p[n++] = 0xe0042078;            /* idle: ld [%l0 + 0x78], %l0 */
+        p[n++] = 0x9fc40000;            /* call %l0 */
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = 0x11000002;            /*  sethi %hi(0x800), %o0 */
+        break;
+    case SOLARIS251:
+        /*
+         * Solaris 2.5.1 idle(): disp_nrunnable at %l4 + 0, the test of
+         * ncpus (1, at RAM_TLB_TYPE) after the call
+         */
+        p[n++] = 0xd0052000;            /* ld [%l4], %o0 */
+        p[n++] = 0x80900008;            /* test: tst %o0 */
+        p[n] = bcc_to(BE, LOOP + n, LOOP + 8) | (1 << 29); n++;  /* be,a */
+        p[n++] = 0x03000002;            /*  sethi %hi(0x800), %g1 */
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* swtch */
+        p[n++] = NOP;
+        p[n] = bcc_to(BA, LOOP + n, LOOP + 12); n++;
+        p[n++] = 0x13000002;            /*  sethi %hi(0x800), %o1 */
+        p[n++] = 0xc2006078;            /* idle: ld [%g1 + 0x78], %g1 */
+        p[n++] = 0x9fc04000;            /* call %g1 */
+        p[n++] = NOP;
+        p[n++] = 0x13000002;            /* sethi %hi(0x800), %o1 */
+        p[n++] = 0xd2026070;            /* ncpus: ld [%o1 + 0x70], %o1 */
+        p[n++] = 0x80a26001;            /* cmp %o1, 1 */
+        p[n] = bcc_to(BE, LOOP + n, LOOP + 1) | (1 << 29); n++;  /* be,a */
+        p[n++] = 0xd0052000;            /*  ld [%l4], %o0 */
+        break;
+    case LINUX24:
+        /*
+         * Linux 2.4 cpu_idle(): the wait for need_resched at %g6 + 0x20;
+         * schedule() at FUNC counts the round, check_pgt_cache() at
+         * FUNC + 3 returns to the wait
+         */
+        p[n++] = 0xd059a020;            /* wait: ldx [%g6 + 0x20], %o0 */
+        p[n] = brz_o0_to(LOOP + n, LOOP); n++;
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* schedule */
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC + 3); n++;     /* check_pgt_cache */
+        p[n++] = 0x9e03ffe4;            /*  add %o7, -28, %o7 */
+        break;
+    case LINUX2427:
+        /*
+         * Linux 2.4.27 cpu_idle(): need_resched tested before the wait,
+         * and "b top" after check_pgt_cache()
+         */
+        p[n++] = 0xd059a020;            /* top: ldx [%g6 + 0x20], %o0 */
+        p[n] = brnz_o0_to(LOOP + n, LOOP + 6); n++;
+        p[n++] = NOP;
+        p[n++] = 0xd059a020;            /* wait: ldx [%g6 + 0x20], %o0 */
+        p[n] = brz_o0_to(LOOP + n, LOOP + 3); n++;
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* schedule */
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC + 3); n++;     /* check_pgt_cache */
+        p[n++] = NOP;
+        p[n] = bpcc_xcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = NOP;
+        break;
+    case LINUX2618:
+        /*
+         * Linux 2.6.18 cpu_idle(): the flags at %g6 + 8; schedule() at
+         * FUNC counts the round; tlb_type (1) at RAM_TLB_TYPE, so the
+         * sun4v branch (clear_bit() at FUNC + 3) is never taken
+         */
+        p[n++] = 0xc259a008;            /* top: ldx [%g6 + 8], %g1 */
+        p[n++] = 0x80886008;            /* btst 8, %g1 */
+        p[n] = bpcc_xcc_to(BE, LOOP + n, LOOP + 7); n++;
+        p[n++] = 0x03000002;            /*  sethi %hi(0x800), %g1 */
+        p[n] = call_to(LOOP + n, FUNC); n++;         /* schedule */
+        p[n++] = NOP;
+        p[n++] = 0x03000002;            /* sethi %hi(0x800), %g1 */
+        p[n++] = 0xc2006070;            /* yield: ld [%g1 + 0x70], %g1 */
+        p[n++] = 0x80a06003;            /* cmp %g1, 3 */
+        p[n] = bpcc_icc_to(BNE, LOOP + n, LOOP); n++;
+        p[n++] = 0x9010200e;            /*  mov 14, %o0 */
+        p[n] = call_to(LOOP + n, FUNC + 3); n++;     /* clear_bit */
+        p[n++] = 0x9201a008;            /*  add %g6, 8, %o1 */
+        p[n] = bcc_to(BA, LOOP + n, LOOP); n++;
+        p[n++] = NOP;
+        break;
+    case LINUX2628:
+        /*
+         * Linux 2.6.27 cpu_idle(): tlb_type in %g2 and the flags' address
+         * in %o1 before the loop; out: (the common tail) counts the round
+         */
+        p[n++] = 0xc4002870;            /* ld [0x870], %g2 */
+        p[n++] = 0x9201a008;            /* add %g6, 8, %o1 */
+        p[n++] = 0xc25a4000;            /* top: ldx [%o1], %g1 */
+        p[n++] = 0x82086008;            /* and %g1, 8, %g1 */
+        p[n] = brnz_g1_to(LOOP + n, LOOP + 10); n++;
+        p[n++] = 0x80a0a003;            /*  cmp %g2, 3 */
+        p[n] = bpcc_icc_to(BNE, LOOP + n, LOOP + 2); n++;
+        p[n++] = NOP;
+        p[n] = call_to(LOOP + n, FUNC + 3); n++;     /* clear_bit */
+        p[n++] = 0x9010200e;            /*  mov 14, %o0 */
+        break;
     case FREEBSD:
         /*
          * FreeBSD 12 sched_idletd(): the tdq at %l4, tdq_load at + 0,
@@ -460,6 +606,19 @@ static char *write_prom(int k, const IdleCase *t)
     code[n++] = 0xce702868;                         /* stx %g7, [0x868] */
     code[n++] = 0x8e102001;                         /* mov 1, %g7 */
     code[n++] = 0xce202870;                         /* st %g7, [0x870] */
+    code[n++] = 0xc8702880;                         /* stx %g4, [0x880] */
+    if (k == SOLARIS26 || k == SOLARIS251) {
+        /* FUNC's three words at RAM_FUNC32, idle_cpu (32 bits) to them */
+        static const uint32_t func[] = { 0xea702808, 0x81c3e008, 0xaa056001 };
+
+        code[n++] = 0x05000000 | (RAM_FUNC32 >> 10); /* sethi %hi, %g2 */
+        for (i = 0; i < ARRAY_SIZE(func); i++) {
+            code[n++] = 0x03000000 | (func[i] >> 10);   /* sethi %hi, %g1 */
+            code[n++] = 0x82106000 | (func[i] & 0x3ff); /* or %g1, %lo */
+            code[n++] = 0xc220a000 | (4 * i);       /* st %g1, [%g2 + ..] */
+        }
+        code[n++] = 0xc4202000 | RAM_IDLE_CPU32;    /* st %g2, [0x878] */
+    }
     code[n++] = 0x95902006;                         /* wrpr %g0, 6, %cansave */
     code[n++] = 0x97902000;                         /* wrpr %g0, 0, %canrestore */
     code[n++] = 0x9b902000;                         /* wrpr %g0, 0, %otherwin */
@@ -554,17 +713,46 @@ typedef struct IdleTest {
     const IdleCase *c;
 } IdleTest;
 
-/* The rounds and ticks of 300 ms, once the loop has started */
+/* Linux 2.4's and 2.6's waits, which call nothing while there is no work */
+static bool waits(int kernel)
+{
+    return kernel == LINUX24 || kernel == LINUX2427 || kernel == LINUX2618 ||
+           kernel == LINUX2628;
+}
+
+/* No round to wait for in a wait without work */
+static bool counts_rounds(int kernel, const IdleCase *c)
+{
+    return !waits(kernel) || c->word;
+}
+
+/*
+ * The rounds and ticks of 300 ms, once the loop has started; with halts,
+ * the halts QEMU traced (sparc64_idle) in the whole run
+ */
 static void run(int kernel, const IdleCase *c, const char *machine,
-                uint64_t *rounds, uint64_t *ticks)
+                uint64_t *rounds, uint64_t *ticks, int *halts)
 {
     g_autofree char *prom = write_prom(kernel, c);
+    g_autofree char *log = NULL;
+    g_autofree char *trace = NULL;
     gint64 end = g_get_monotonic_time() + 30 * G_TIME_SPAN_SECOND;
-    QTestState *qts = qtest_initf("-machine %s -accel tcg -nodefaults "
-                                  "-bios %s", machine, prom);
+    QTestState *qts;
     uint64_t r0, k0;
+    int fd;
 
-    while (qtest_readq(qts, RAM_ROUNDS) == 0) {
+    if (halts) {
+        fd = g_file_open_tmp("sun4u-idle-trace-XXXXXX", &log, NULL);
+        g_assert_cmpint(fd, >=, 0);
+        close(fd);
+        qts = qtest_initf("-machine %s -accel tcg -nodefaults -bios %s "
+                          "-trace sparc64_idle -D %s", machine, prom, log);
+    } else {
+        qts = qtest_initf("-machine %s -accel tcg -nodefaults -bios %s",
+                          machine, prom);
+    }
+
+    while (counts_rounds(kernel, c) && qtest_readq(qts, RAM_ROUNDS) == 0) {
         g_assert_cmpint(g_get_monotonic_time(), <, end);
         g_usleep(1000);
     }
@@ -577,6 +765,19 @@ static void run(int kernel, const IdleCase *c, const char *machine,
     g_assert_cmphex(qtest_readq(qts, RAM_TRAP), ==, 0);
     qtest_quit(qts);
     unlink(prom);
+    if (halts) {
+        const char *p;
+
+        g_assert_true(g_file_get_contents(log, &trace, NULL, NULL));
+        unlink(log);
+        *halts = 0;
+        for (p = trace; (p = strstr(p, "idle loop halt")); p++) {
+            (*halts)++;
+        }
+        g_test_message("%s: %" PRIu64 " rounds, %" PRIu64 " ticks in "
+                       "300 ms, %d halts", machine, *rounds, *ticks, *halts);
+        return;
+    }
     g_test_message("%s: %" PRIu64 " rounds, %" PRIu64 " ticks in 300 ms",
                    machine, *rounds, *ticks);
 }
@@ -585,15 +786,40 @@ static void test_idle(const void *data)
 {
     const IdleTest *t = data;
     uint64_t rounds, ticks, spin, spin_ticks;
+    int halts;
 
-    run(t->kernel, t->c, t->c->machine, &rounds, &ticks);
+    if (waits(t->kernel)) {
+        /*
+         * The wait changes nothing the test could count: the trace says
+         * whether QEMU halted there. With need_resched set the loop goes
+         * on to schedule(), which counts.
+         */
+        run(t->kernel, t->c, t->c->machine, &rounds, &ticks, &halts);
+        if (t->c->tick) {
+            /* each tick wakes the CPU, the loop halts again after 100 us */
+            g_assert_cmpuint(ticks, >, 50);
+            g_assert_cmpint(halts, >, 50);
+            g_assert_cmpuint(rounds, ==, 0);
+        } else if (t->c->halts) {
+            g_assert_cmpint(halts, >, 0);
+            g_assert_cmpuint(rounds, ==, 0);
+        } else {
+            g_assert_cmpint(halts, ==, 0);
+            if (t->c->word) {
+                g_assert_cmpuint(rounds, >, 0);
+            }
+        }
+        return;
+    }
+    run(t->kernel, t->c, t->c->machine, &rounds, &ticks, NULL);
     if (t->c->tick) {
         /*
          * ~300 ticks in 300 ms: each wakes the CPU, its handler runs and
          * the loop goes on, spinning 100 us before it halts again. Spinning
          * all the time, as with idle-halt=off, it runs many more rounds.
          */
-        run(t->kernel, t->c, "sun4u,idle-halt=off", &spin, &spin_ticks);
+        run(t->kernel, t->c, "sun4u,idle-halt=off", &spin, &spin_ticks,
+            NULL);
         g_assert_cmpuint(ticks, >, 50);
         g_assert_cmpuint(spin_ticks, >, 50);
         g_assert_cmpuint(rounds, >, 0);
@@ -686,7 +912,8 @@ static void test_tick_race(const void *data)
 
     qts = qtest_initf("-machine %s -accel tcg -nodefaults -bios %s "
                       "-trace sparc64_idle -D %s", t->c->machine, prom, fifo);
-    while (qtest_readq(qts, RAM_ROUNDS) == 0) {
+    while (counts_rounds(t->kernel, t->c) &&
+           qtest_readq(qts, RAM_ROUNDS) == 0) {
         g_assert_cmpint(g_get_monotonic_time(), <, end);
         g_usleep(1000);
     }
@@ -735,15 +962,18 @@ static void test_tick_race(const void *data)
         return;
     }
     g_assert_cmpuint(ticks, >, 50);
-    g_assert_cmpuint(rounds, >, 0);
+    if (counts_rounds(t->kernel, t->c)) {
+        g_assert_cmpuint(rounds, >, 0);
+    }
 }
 #endif
 
 int main(int argc, char **argv)
 {
     static const char *const kernels[] = {
-        "netbsd", "openbsd", "solaris", "tribblix", "solaris7", "freebsd",
-        "linux-3.2", "linux-7.3", "linux-6.1", "linux-7.0"
+        "netbsd", "openbsd", "solaris", "tribblix", "solaris7", "solaris2.6",
+        "solaris2.5.1", "freebsd", "linux-2.4", "linux-2.4.27", "linux-2.6.18",
+        "linux-2.6.27", "linux-3.2", "linux-7.3", "linux-6.1", "linux-7.0"
     };
     static const IdleCase cases[] = {
         { "idle", "sun4u", 0, PS_PEF_PRIV_IE, 0, false, true },
@@ -797,6 +1027,12 @@ int main(int argc, char **argv)
                      k == LINUX32 ? ARRAY_SIZE(linux32_cases) :
                      ARRAY_SIZE(cases);
 
+#ifndef CONFIG_TRACE_LOG
+            /* The Linux 2.4 and 2.6 cases read the trace */
+            if (waits(k)) {
+                continue;
+            }
+#endif
             for (i = 0; i < nc; i++) {
                 IdleTest *t = &tests[n++];
                 g_autofree char *name = g_strdup_printf("sun4u-idle/%s/%s",
