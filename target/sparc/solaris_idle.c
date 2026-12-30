@@ -169,9 +169,18 @@ void HELPER(solaris_idle)(CPUSPARCState *env, target_ulong pc,
  *                 swtch();
  *         }
  *
+ * The Generic (unpatched) 2.2 kernel, the one on the 2.2 CD, tests the
+ * highest priority queued instead (a signed halfword, -1 when no thread
+ * is queued):
+ *
+ *   2.2:  while (ncpus == 1) {
+ *             if (CPU->cpu_disp.disp_maxrunpri != -1)
+ *                 swtch();
+ *         }
+ *
  * The translator finds the annulled branch back to the top of the loop
  * (gen_solaris_early_idle() in translate.c). At it, this helper halts the
- * CPU when the loop has nothing to do: (*work & mask) is 0 and, in 2.2,
+ * CPU when the loop has nothing to do: (*work & mask) is idle and, in 2.2,
  * ncpus is 1. Then, as above, interrupts must be enabled at level 0 with
  * none pending. The CPU goes on at the branch after the next interrupt,
  * with the condition codes the loop set, so the loop runs its round as
@@ -179,7 +188,7 @@ void HELPER(solaris_idle)(CPUSPARCState *env, target_ulong pc,
  */
 void HELPER(solaris_early_idle)(CPUSPARCState *env, target_ulong pc,
                                 target_ulong work, target_ulong mask,
-                                target_ulong ncpus)
+                                target_ulong idle, target_ulong ncpus)
 {
     CPUState *cs = env_cpu(env);
     uint32_t val;
@@ -189,7 +198,7 @@ void HELPER(solaris_early_idle)(CPUSPARCState *env, target_ulong pc,
         cpu_test_interrupt(cs, CPU_INTERRUPT_HARD)) {
         return;
     }
-    if (!sparc_idle_read(env, work, 4, &val) || (val & mask)) {
+    if (!sparc_idle_read(env, work, 4, &val) || (val & mask) != idle) {
         return;
     }
     if (ncpus && (!sparc_idle_read(env, ncpus, 4, &val) || val != 1)) {

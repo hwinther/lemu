@@ -6559,7 +6559,7 @@ static void gen_solaris_early_idle(DisasContext *dc, CPUSPARCState *env,
     target_ulong top = dc->pc + 4 * sextract32(insn, 0, 22);
     target_ulong ncpus = 0;
     uint32_t w[SOL22_IDLE_LEN];
-    TCGv work, mask;
+    TCGv work, mask, idle = tcg_constant_tl(0);
     int i;
 
     /* The branch is not in a delay slot */
@@ -6621,33 +6621,57 @@ static void gen_solaris_early_idle(DisasContext *dc, CPUSPARCState *env,
          *       be,a  top               still one CPU
          *        ld    [%z + off], %x
          * The call keeps only the local and in registers: %z is one.
+         *
+         * The Generic (unpatched) 2.2 kernel tests another word of the
+         * same structure, the signed halfword disp_maxrunpri, against -1
+         * (no thread queued):
+         *
+         * top:  cmp   %x, -1            CPU->cpu_disp.disp_maxrunpri
+         *       ...                     as above
+         *        ldsh  [%z + off], %x
          */
-        int x = extract32(w[0], 0, 5), y = extract32(w[5], 25, 5);
-        int z = extract32(w[9], 14, 5);
+        bool maxrunpri = (w[0] & 0xfff83fff) == 0x80a03fff;
+        int x = maxrunpri ? extract32(w[0], 14, 5) : extract32(w[0], 0, 5);
+        int y = extract32(w[5], 25, 5), z = extract32(w[9], 14, 5);
         int32_t off = sextract32(w[9], 0, 13);
 
-        if ((w[0] & 0xffffffe0) != 0x80900000 ||
+        if ((!maxrunpri && (w[0] & 0xffffffe0) != 0x80900000) ||
             w[1] != 0x22800005 || w[2] != w[5] ||
             (w[3] & 0xc0000000) != 0x40000000 || w[4] != 0x01000000 ||
             (w[5] & 0xc1c00000) != 0x01000000 ||
             (w[6] & 0xc1f82000) != 0xc0002000 ||
             extract32(w[6], 25, 5) != y || extract32(w[6], 14, 5) != y ||
             w[7] != (0x80a02001 | (y << 14)) ||
-            (w[9] & 0xc1f82000) != 0xc0002000 ||
+            (w[9] & 0xc1f82000) != (maxrunpri ? 0xc0502000 : 0xc0002000) ||
+            (maxrunpri && (off & 1)) ||
             extract32(w[9], 25, 5) != x || z < 16 || z == x || z == y) {
             return;
         }
         ncpus = sol_early_addr(w[5], w[6]);
-        trace_sparc_solaris_early_idle_match("2.2", dc->pc, z, off, 0);
         work = tcg_temp_new();
-        tcg_gen_addi_tl(work, gen_load_gpr(dc, z), off);
-        mask = tcg_constant_tl(0xffffffff);
+        if (maxrunpri) {
+            /*
+             * The helper reads the aligned word that holds the halfword;
+             * the loop has nothing to do while the halfword is -1
+             */
+            uint32_t half = off & 2 ? 0x0000ffff : 0xffff0000;
+
+            trace_sparc_solaris_early_idle_match("2.2 Generic", dc->pc, z,
+                                                 off, 0);
+            tcg_gen_addi_tl(work, gen_load_gpr(dc, z), off & ~3);
+            mask = tcg_constant_tl(half);
+            idle = tcg_constant_tl(half);
+        } else {
+            trace_sparc_solaris_early_idle_match("2.2", dc->pc, z, off, 0);
+            tcg_gen_addi_tl(work, gen_load_gpr(dc, z), off);
+            mask = tcg_constant_tl(0xffffffff);
+        }
     }
 
     /* The helper reads the clock */
     translator_io_start(&dc->base);
     gen_helper_solaris_early_idle(tcg_env, tcg_constant_tl(dc->pc), work,
-                                  mask, tcg_constant_tl(ncpus));
+                                  mask, idle, tcg_constant_tl(ncpus));
 }
 
 /*
