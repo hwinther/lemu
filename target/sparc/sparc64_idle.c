@@ -79,6 +79,9 @@
  * As in the sun4m idle loops, the loop spins on for 100 us before the
  * first halt, as a disk request often completes that soon.
  *
+ *   Solaris 2.5.1 and 2.6 (32-bit kernels) lay idle() out as 7 and 8 do,
+ *   2.5.1 with the ncpus test after the call; the word is the same.
+ *
  *   Linux arch_cpu_idle(), which the generic idle loop calls with
  *   interrupts disabled (%pil 14) once it has found need_resched() clear:
  *       if (tlb_type != hypervisor)

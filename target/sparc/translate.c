@@ -7431,9 +7431,9 @@ static bool s64_idle_solaris(const uint32_t *w, target_ulong pc,
 }
 
 /*
- * Solaris 7 and 8, idle() with one CPU (w[S64_IDLE_BEFORE] is the call),
- * as Sun's older compiler lays it out: the branch goes to the idle_cpu
- * call when there is no work, and swtch() comes first:
+ * Solaris 2.6, 7 and 8, idle() with one CPU (w[S64_IDLE_BEFORE] is the
+ * call), as Sun's older compiler lays it out: the branch goes to the
+ * idle_cpu call when there is no work, and swtch() comes first:
  *
  *        ld    [%cpu + nrunnable], %x
  *        cmp   %x, 0
@@ -7443,15 +7443,16 @@ static bool s64_idle_solaris(const uint32_t *w, target_ulong pc,
  *         nop
  *        b     top
  *         ...
- *  idle: ldx   [%y + %lo(idle_cpu)], %z
+ *  idle: ldx   [%y + %lo(idle_cpu)], %z   (2.6's 32-bit kernel: ld)
  *        call  %z                         <- here
  *         nop
  *        b     top
  *
- * The word is disp_nrunnable, in the CPU structure.
+ * The word is disp_nrunnable, in the CPU structure. wide: the 64-bit
+ * kernels of 7 and 8 (ldx), else 2.6's 32-bit one (ld).
  */
-static bool s64_idle_solaris7(const uint32_t *w, target_ulong pc,
-                              S64IdleWord *iw)
+static bool s64_idle_solaris7_layout(const uint32_t *w, target_ulong pc,
+                                     S64IdleWord *iw, bool wide)
 {
     const uint32_t *c = w + S64_IDLE_BEFORE;
     target_ulong t, top, top2, sw;
@@ -7464,7 +7465,9 @@ static bool s64_idle_solaris7(const uint32_t *w, target_ulong pc,
         !s64_bcc(c[-7], pc - 28, S64_BE, &t) || t != pc - 4 ||
         !s64_call(c[-5], pc - 20, &sw) || c[-4] != S64_NOP ||
         !s64_bcc(c[-3], pc - 12, S64_BA, &top) ||
-        !s64_ldx(c[-1], &a, &off2, &z) || S64_RS1(c[0]) != z ||
+        !(wide ? s64_ldx(c[-1], &a, &off2, &z) :
+                 s64_lduw(c[-1], &a, &off2, &z)) ||
+        S64_RS1(c[0]) != z ||
         c[1] != S64_NOP || !s64_bcc(c[2], pc + 8, S64_BA, &top2) ||
         top2 != top || top > pc - 36 || pc - top > 4 * 64) {
         return false;
@@ -7561,6 +7564,108 @@ static bool s64_idle_solaris_mp(const uint32_t *w, target_ulong pc,
         return false;
     }
     iw->reg = disp;
+    iw->off = off;
+    return true;
+}
+
+static bool s64_idle_solaris7(const uint32_t *w, target_ulong pc,
+                              S64IdleWord *iw)
+{
+    return s64_idle_solaris7_layout(w, pc, iw, true);
+}
+
+static bool s64_idle_solaris26(const uint32_t *w, target_ulong pc,
+                               S64IdleWord *iw)
+{
+    return s64_idle_solaris7_layout(w, pc, iw, false);
+}
+
+/* tst %rs (orcc %g0, %rs, %g0, or orcc %rs, %g0, %g0); the register */
+static bool s64_tst(uint32_t w, int *rs)
+{
+    if ((w & 0xffffffe0) == 0x80900000) {        /* orcc %g0, %rs2, %g0 */
+        *rs = extract32(w, 0, 5);
+        return true;
+    }
+    if ((w & 0xfff83fff) == 0x80900000) {        /* orcc %rs1, %g0, %g0 */
+        *rs = S64_RS1(w);
+        return true;
+    }
+    return false;
+}
+
+/* cmp %rs1, 1 (subcc %rs1, 1, %g0) */
+static bool s64_cmp1(uint32_t w, int *rs1)
+{
+    if ((w & 0xfff83fff) != 0x80a02001) {
+        return false;
+    }
+    *rs1 = S64_RS1(w);
+    return true;
+}
+
+/*
+ * Solaris 2.5.1's idle() with one CPU, 32-bit kernel (w[S64_IDLE_BEFORE]
+ * is the call). Laid out as 2.6's, but the loop tests ncpus after the
+ * call rather than before the load, and its last branch goes back to the
+ * test with the load in its delay slot:
+ *
+ *        ld    [%cpu + nrunnable], %x     (%cpu: the disp_t, CPU + 0x48)
+ *  test: tst   %x
+ *        be,a  idle
+ *         sethi %hi(idle_cpu), %y
+ *        call  swtch
+ *         nop
+ *        b     ncpus
+ *         sethi %hi(ncpus), %n
+ *  idle: ld    [%y + %lo(idle_cpu)], %z
+ *        call  %z                         <- here
+ *         nop
+ *        sethi %hi(ncpus), %n
+ * ncpus: ld    [%n + %lo(ncpus)], %n
+ *        cmp   %n, 1
+ *        be,a  test
+ *         ld   [%cpu + nrunnable], %x
+ *
+ * The word is disp_nrunnable.
+ */
+static bool s64_idle_solaris251(const uint32_t *w, target_ulong pc,
+                                S64IdleWord *iw)
+{
+    const uint32_t *c = w + S64_IDLE_BEFORE;
+    target_ulong t, sw;
+    int cpu, x, x2, y, a, z, n, n2, n3;
+    int32_t off, off2, off3;
+
+    if (extract32(c[0], 30, 2) != 2 ||
+        !s64_lduw(c[-9], &cpu, &off, &x) ||
+        !s64_tst(c[-8], &x2) || x2 != x ||
+        !s64_bcc(c[-7], pc - 28, S64_BE, &t) || t != pc - 4 ||
+        !s64_call(c[-5], pc - 20, &sw) || c[-4] != S64_NOP ||
+        !s64_bcc(c[-3], pc - 12, S64_BA, &t) || t != pc + 12 ||
+        c[-2] != c[2] ||
+        !s64_lduw(c[-1], &a, &off2, &z) || S64_RS1(c[0]) != z ||
+        c[1] != S64_NOP ||
+        !s64_lduw(c[3], &n2, &off3, &n3) ||
+        !s64_cmp1(c[4], &n) || n != n3 ||
+        !s64_bcc(c[5], pc + 20, S64_BE, &t) || t != pc - 32 ||
+        c[6] != c[-9]) {
+        return false;
+    }
+    /* sethi %hi(idle_cpu), %y for the ld; sethi %hi(ncpus), %n */
+    if (extract32(c[-6], 22, 10) != (extract32(c[-6], 25, 5) << 3 | 4) ||
+        c[-6] == S64_NOP ||
+        extract32(c[2], 22, 10) != (extract32(c[2], 25, 5) << 3 | 4) ||
+        S64_RD(c[2]) != n2 || c[2] == S64_NOP) {
+        return false;
+    }
+    y = S64_RD(c[-6]);
+    /* Nothing in the loop writes %cpu */
+    if (a != y || cpu == 0 || cpu == x || cpu == y || cpu == z ||
+        cpu == n || cpu == 15) {
+        return false;
+    }
+    iw->reg = cpu;
     iw->off = off;
     return true;
 }
@@ -7798,6 +7903,8 @@ static const Sparc64IdleLoop sparc64_idle_loops[] = {
     { "OpenBSD", s64_idle_openbsd },
     { "Solaris", s64_idle_solaris },
     { "Solaris 7/8", s64_idle_solaris7 },
+    { "Solaris 2.6", s64_idle_solaris26 },
+    { "Solaris 2.5.1", s64_idle_solaris251 },
     { "FreeBSD", s64_idle_freebsd, false, 0,
       SPARC64_IDLE_TL1 | SPARC64_IDLE_NO_POLL },
     { "Linux", s64_idle_linux, true, 14 },
@@ -7871,6 +7978,7 @@ static void gen_sparc64_idle(DisasContext *dc, CPUSPARCState *env,
         return;
     }
 }
+
 #endif
 
 static void sparc_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
