@@ -2550,6 +2550,74 @@ static void test_mix_registers(void)
     unlink(log);
 }
 
+/*
+ * A state from before the mixer, version 2: the inputs' registers were 0
+ * after a reset and did nothing. Loading it must not turn the inputs on;
+ * a register that the guest wrote stays as it is.
+ *
+ * The state is one of this QEMU, changed in the file: the section's
+ * version, and the registers as the old reset left them. The layout of
+ * the section is the same in both versions.
+ */
+#define CS_SECTION_REGS 16      /* 32-bit registers before the codec's */
+
+static void test_mix_old_state(void)
+{
+    static const uint8_t inputs[] = { 2, 3, 4, 5, 18, 19 };
+    static const char name[] = "cs4231";
+    g_autofree char *path = NULL;
+    g_autofree char *uri = NULL;
+    g_autofree char *data = NULL;
+    QTestState *src, *dst;
+    uint8_t *p, *sec = NULL;
+    gsize len, i;
+    int fd;
+
+    fd = g_file_open_tmp("sun4m-cs4231-XXXXXX.mig", &path, NULL);
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    uri = g_strdup_printf("file:%s", path);
+
+    src = qtest_init("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0");
+    for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+        g_assert_cmphex(codec_read(src, inputs[i]), ==, 0x88);
+    }
+    migrate_to_file(src, uri);
+    qtest_quit(src);
+
+    /* the section: its name, the instance, the version, then the fields */
+    g_assert_true(g_file_get_contents(path, &data, &len, NULL));
+    for (i = 0; i + sizeof(name) + 8 < len; i++) {
+        p = (uint8_t *)data + i;
+        if (!memcmp(p, name, sizeof(name) - 1) &&
+            !ldl_be_p(p + sizeof(name) - 1) &&
+            ldl_be_p(p + sizeof(name) - 1 + 4) - 2 < 2) {
+            g_assert_null(sec);
+            sec = p + sizeof(name) - 1 + 4;
+        }
+    }
+    g_assert_nonnull(sec);
+    stl_be_p(sec, 2);
+    p = sec + 4 + CS_SECTION_REGS * 4;
+    for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+        g_assert_cmphex(p[inputs[i]], ==, 0x88);
+        p[inputs[i]] = 0;
+    }
+    /* the left LINE input, as a guest left it: on, with a gain */
+    p[18] = 0x05;
+    g_assert_true(g_file_set_contents(path, data, len, NULL));
+
+    dst = qtest_initf("-machine SS-5,audiodev=snd0 -audiodev none,id=snd0 "
+                      "-incoming %s", uri);
+    wait_running(dst);
+    for (i = 0; i < ARRAY_SIZE(inputs); i++) {
+        g_assert_cmphex(codec_read(dst, inputs[i]), ==,
+                        inputs[i] == 18 ? 0x05 : 0x88);
+    }
+    qtest_quit(dst);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -2596,6 +2664,7 @@ int main(int argc, char **argv)
     qtest_add_func("sun4m-cs4231/mix-loopback", test_mix_loopback);
     qtest_add_func("sun4m-cs4231/mix-playback", test_mix_playback);
     qtest_add_func("sun4m-cs4231/mix-registers", test_mix_registers);
+    qtest_add_func("sun4m-cs4231/mix-old-state", test_mix_old_state);
 
     return g_test_run();
 }
