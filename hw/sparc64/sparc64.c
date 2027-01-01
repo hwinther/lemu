@@ -250,6 +250,9 @@ void sparc64_cpu_reset_at(SPARCCPU *cpu, uint64_t pc)
     env->ivec_status = 0;
     memset(env->ivec_data, 0, sizeof(env->ivec_data));
     env->ivec_queued = 0;
+    memset(env->ivec_out, 0, sizeof(env->ivec_out));
+    env->ivec_out_status = 0;
+    env->ivec_out_since = 0;
 
     env->pc = pc;
     env->npc = pc + 4;
