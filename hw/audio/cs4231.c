@@ -976,6 +976,9 @@ static int cs_post_load(void *opaque, int version_id)
     if (fifo_len > CS4231_FIFO || fifo_len % 2) {
         return -EINVAL;
     }
+    if (version_id < 3) {
+        cs4231_codec_mute_old_inputs(&s->codec);
+    }
     cs4231_codec_post_load(&s->codec);
     cs_play_update(s);
     cs_cap_update(s);
@@ -1081,7 +1084,7 @@ static const VMStateDescription vmstate_cs4231_capture = {
  */
 static const VMStateDescription vmstate_cs4231 = {
     .name ="cs4231",
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .pre_load = cs_pre_load,
     .post_load = cs_post_load,

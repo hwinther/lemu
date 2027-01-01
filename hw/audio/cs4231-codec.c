@@ -1339,6 +1339,28 @@ void cs4231_codec_write(CS4231Codec *c, int reg, uint32_t val)
     }
 }
 
+/*
+ * A state from before the codec had its mixer. The input registers were 0
+ * after a reset then and did nothing; now 0 is an input that is on at 0 dB.
+ * One that is still 0 was most likely never written: mute it, as a reset
+ * does now, or loading the state would turn on the host's input and play
+ * it. What the guest did write stays.
+ */
+void cs4231_codec_mute_old_inputs(CS4231Codec *c)
+{
+    static const uint8_t in[] = {
+        CS4231_LAUX1, CS4231_RAUX1, CS4231_LAUX2, CS4231_RAUX2,
+        CS4231_LLINE, CS4231_RLINE,
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(in); i++) {
+        if (!c->dregs[in[i]]) {
+            c->dregs[in[i]] = CS_IN_RESET;
+        }
+    }
+}
+
 void cs4231_codec_post_load(CS4231Codec *c)
 {
     uint32_t fifo_len = c->fifo_len;

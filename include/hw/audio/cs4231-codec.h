@@ -199,5 +199,7 @@ void cs4231_codec_play_drop(CS4231Codec *c, int64_t now);
 
 /* Migration: the registers are loaded, the voice is opened again */
 void cs4231_codec_post_load(CS4231Codec *c);
+/* Before it, for a state from before the mixer: its inputs stay off */
+void cs4231_codec_mute_old_inputs(CS4231Codec *c);
 
 #endif
